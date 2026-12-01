@@ -24,6 +24,7 @@ use Currency;
 use Validate;
 use Configuration;
 use Tools;
+use RuntimeException;
 
 /**
  * Aggregate with common payment methods.
@@ -73,11 +74,12 @@ class PaymentAggregate
      * @param       CallbackResponse        $callback               Callback object.
      * @param       string                  $paynet_payment_id      Gateway payment id saved when the payment was started.
      * @param       float                   $amount                 Amount sent to the gateway (cart total if null).
+     * @param       string                  $currency               Currency sent to the gateway (cart currency if null).
      * @param       boolean                 $server_callback        True for the gateway server callback, false for the customer return.
      *
      * @return      CallbackResponse        Callback object.
      */
-    public function finishSale(Cart $prestashop_cart, CallbackResponse $callback, $paynet_payment_id, $amount = null, $server_callback = false)
+    public function finishSale(Cart $prestashop_cart, CallbackResponse $callback, $paynet_payment_id, $amount = null, $server_callback = false, $currency = null)
     {
         $payment_processor  = new PaymentProcessor;
         $paynet_transaction = $this->getPaynetTransaction($prestashop_cart);
@@ -90,14 +92,23 @@ class PaymentAggregate
             $paynet_transaction->getPayment()->setAmount($amount);
         }
 
-        if ($server_callback)
+        if (is_string($currency) && $currency !== '')
         {
-            return $payment_processor->processPaynetEasyCallback($callback, $paynet_transaction);
+            $paynet_transaction->getPayment()->setCurrency($currency);
         }
 
-        $paynet_transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
+        if ($server_callback)
+        {
+            $callback_response = $payment_processor->processPaynetEasyCallback($callback, $paynet_transaction);
+        }
+        else
+        {
+            $paynet_transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
+            $callback_response = $payment_processor->processCustomerReturn($callback, $paynet_transaction);
+        }
 
-        return $payment_processor->processCustomerReturn($callback, $paynet_transaction);
+        // An approved result is confirmed by the library with a status request
+        return $callback_response;
     }
 
     /**
@@ -131,6 +142,16 @@ class PaymentAggregate
      */
     protected function getQueryConfig($return_url = null, $callback_url = null)
     {
+        // The gateway of the active mode is reached over https only
+        $gateway_url = Configuration::get('PAYNETEASY_GATEWAY_MODE') === 'production'
+            ? Configuration::get('PAYNETEASY_PRODUCTION_GATEWAY')
+            : Configuration::get('PAYNETEASY_SANDBOX_GATEWAY');
+
+        if (!\PaynetEasy::isHttpsUrl($gateway_url))
+        {
+            throw new RuntimeException('Gateway url must start with https://');
+        }
+
         $query_config = new QueryConfig;
 
         $query_config

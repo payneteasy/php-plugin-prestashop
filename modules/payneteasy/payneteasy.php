@@ -26,7 +26,7 @@ class PaynetEasy extends PaymentModule
     {
         $this->name            = 'payneteasy';
         $this->tab             = 'payments_gateways';
-        $this->version         = '1.1.3';
+        $this->version         = '1.1.4';
         $this->author          = 'Artem Ponomarenko';
         $this->currencies_mode = 'radio';
         $this->submit_action   = 'submit_' . $this->name;
@@ -108,6 +108,13 @@ class PaynetEasy extends PaymentModule
             return $this->generateConfigForm();
         }
 
+        // The gateways are reached over https only
+        if (    !self::isHttpsUrl(Tools::getValue('PAYNETEASY_SANDBOX_GATEWAY'))
+            ||  !self::isHttpsUrl(Tools::getValue('PAYNETEASY_PRODUCTION_GATEWAY')))
+        {
+            return $this->displayError($this->l('Gateway url must start with https://.')) . $this->generateConfigForm();
+        }
+
         if (!$this->saveConfig())
         {
             return $this->displayError($this->l('Can not save configuration.')) . $this->generateConfigForm();
@@ -161,6 +168,7 @@ class PaynetEasy extends PaymentModule
 			`id_prestashop_order` int(10) unsigned,
 			`amount` decimal(20,2) DEFAULT NULL,
 			`currency` char(3) DEFAULT NULL,
+			`return_token` char(64) DEFAULT NULL,
 			PRIMARY KEY (`id_paynet_payment`),
             INDEX (`id_prestashop_cart`),
             INDEX (`id_prestashop_order`)
@@ -353,7 +361,19 @@ class PaynetEasy extends PaymentModule
 
 
     /**
-     * Adds the amount and currency columns to tables created by earlier versions.
+     * True if the url is an absolute https url.
+     *
+     * @param       mixed       $url        Url to check.
+     *
+     * @return      boolean
+     */
+    public static function isHttpsUrl($url)
+    {
+        return is_string($url) && preg_match('#^https://[a-z0-9.-]+(:[0-9]+)?(/\S*)?$#i', $url) === 1;
+    }
+
+    /**
+     * Adds the amount, currency and return token columns to tables created by earlier versions.
      */
     public static function ensurePaymentColumns()
     {
@@ -387,6 +407,11 @@ class PaynetEasy extends PaymentModule
         if (!in_array('currency', $columns))
         {
             $db->execute('ALTER TABLE `' . $table . '` ADD `currency` char(3) DEFAULT NULL');
+        }
+
+        if (!in_array('return_token', $columns))
+        {
+            $db->execute('ALTER TABLE `' . $table . '` ADD `return_token` char(64) DEFAULT NULL');
         }
 
         $checked = true;

@@ -4,20 +4,20 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "db0145c63616461ade8393df373af84d",
+    "content-hash": "69c7445688266b3d02a0c3199c21ecdc",
     "packages": [
         {
             "name": "payneteasy/php-library-payneteasy-api",
-            "version": "v1.1.2",
+            "version": "v1.1.4",
             "source": {
                 "type": "git",
                 "url": "https://github.com/payneteasy/php-library-payneteasy-api.git",
-                "reference": "b06d2d98eef246bf516fd1aa4378bdcae8448fd2"
+                "reference": "f4f42752a1766fa08d3d18db2c37d32d4547a3cf"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/b06d2d98eef246bf516fd1aa4378bdcae8448fd2",
-                "reference": "b06d2d98eef246bf516fd1aa4378bdcae8448fd2",
+                "url": "https://api.github.com/repos/payneteasy/php-library-payneteasy-api/zipball/f4f42752a1766fa08d3d18db2c37d32d4547a3cf",
+                "reference": "f4f42752a1766fa08d3d18db2c37d32d4547a3cf",
                 "shasum": ""
             },
             "require": {
@@ -68,17 +68,17 @@
                 "payneteasy"
             ],
             "support": {
-                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.2",
+                "source": "https://github.com/payneteasy/php-library-payneteasy-api/tree/v1.1.4",
                 "issues": "https://github.com/payneteasy/php-library-payneteasy-api/issues"
             },
-            "time": "2026-11-25T11:15:36+00:00"
+            "time": "2026-12-01T06:06:42+00:00"
         }
     ],
     "packages-dev": [],
     "aliases": [],
     "minimum-stability": "dev",
     "stability-flags": {},
-    "prefer-stable": false,
+    "prefer-stable": true,
     "prefer-lowest": false,
     "platform": {
         "php": ">=7.1.0"

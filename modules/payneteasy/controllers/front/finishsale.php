@@ -312,8 +312,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $paynet_payment_id = (int) $paynet_response->getPaymentPaynetId();
 
         if (    !Validate::isLoadedObject($prestashop_order)
-            ||  $prestashop_order->module !== $this->module->name
-            ||  (int) $prestashop_order->getCurrentState() !== (int) Configuration::get('PS_OS_ERROR'))
+            ||  $prestashop_order->module !== $this->module->name)
         {
             return;
         }
@@ -325,6 +324,14 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             {
                 return;
             }
+        }
+
+        // Another approved payment of the cart came after the order was created with its
+        // payment: it is not added to the order, the merchant is told to check and refund it
+        if ((int) $prestashop_order->getCurrentState() !== (int) Configuration::get('PS_OS_ERROR'))
+        {
+            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
+            return;
         }
 
         $paid_amount = $this->getPaidAmount($prestashop_cart, $paynet_response);
@@ -350,6 +357,38 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         {
             $this->logError("Approved payment amount differs from the total of order {$prestashop_order->id}", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
         }
+    }
+
+    /**
+     * Tells the merchant about an approved payment that is not part of the order:
+     * an error in the log and a private message on the order (once per payment).
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     */
+    protected function reportExtraPayment(Order $prestashop_order, Cart $prestashop_cart, $paynet_payment_id)
+    {
+        $text = 'PaynetEasy: one more approved payment ' . (int) $paynet_payment_id
+              . ' for this order. It is not added to the order: check it in the PaynetEasy back office and refund it.';
+
+        $known = (int) Db::getInstance()->getValue('
+            SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'message`
+            WHERE `id_order` = ' . (int) $prestashop_order->id . " AND `message` = '" . pSQL($text) . "'
+        ", false);
+        if ($known)
+        {
+            return;
+        }
+
+        $this->logError("Extra approved payment for order {$prestashop_order->id}", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+
+        $message = new Message();
+        $message->id_order = (int) $prestashop_order->id;
+        $message->id_cart  = (int) $prestashop_cart->id;
+        $message->message  = $text;
+        $message->private  = 1;
+        $message->add();
     }
 
     /**

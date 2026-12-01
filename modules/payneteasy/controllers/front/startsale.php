@@ -11,6 +11,11 @@ use PaynetEasy\PaynetEasyApi\Transport\Response;
  */
 class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
 {
+    /**
+     * How long the form of a started payment is opened again instead of a new sale
+     */
+    const OPEN_FORM_SECONDS = 900;
+
     public function __construct()
     {
         parent::__construct();
@@ -39,6 +44,16 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         if (!$this->isCartReadyForPayment($prestashop_cart))
         {
             Tools::redirect('index.php?controller=order&step=1');
+            return;
+        }
+
+        // A repeated start (page reload, link prefetch, double click) opens the form of the
+        // attempt started a moment ago instead of a new sale the customer could pay as well.
+        // A final result of an attempt creates the order, and then the cart is not paid here again.
+        $open_form = $this->getOpenPaymentForm($prestashop_cart);
+        if ($open_form !== '')
+        {
+            Tools::redirectLink($open_form);
             return;
         }
 
@@ -111,6 +126,33 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
     }
 
     /**
+     * The payment form of the latest attempt of the cart, if it was started less than
+     * OPEN_FORM_SECONDS ago.
+     *
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     *
+     * @return      string      Form URL or an empty string.
+     */
+    protected function getOpenPaymentForm(Cart $prestashop_cart)
+    {
+        Payneteasy::ensurePaymentColumns();
+
+        $row = Db::getInstance()->getRow('
+            SELECT `redirect_url`, `created` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `id_prestashop_cart` = ' . (int) $prestashop_cart->id . '
+            ORDER BY `id_paynet_payment` DESC
+        ', false);
+
+        $url = is_array($row) ? (string) $row['redirect_url'] : '';
+        if ($url === '' || strpos($url, 'https://') !== 0 || time() - (int) $row['created'] > self::OPEN_FORM_SECONDS)
+        {
+            return '';
+        }
+
+        return $url;
+    }
+
+    /**
      * Saves information about PaynetEasy payment to database.
      *
      * @param       Response        $paynet_response        Response from PaynetEasy server.
@@ -128,6 +170,8 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             'amount'             => number_format((float) $prestashop_cart->getOrderTotal(), 2, '.', ''),
             'currency'           => pSQL(Currency::getCurrencyInstance($prestashop_cart->id_currency)->iso_code),
             'return_token'       => pSQL($return_token),
+            'redirect_url'       => pSQL(substr((string) $paynet_response->getRedirectUrl(), 0, 1024)),
+            'created'            => time(),
         ));
     }
 

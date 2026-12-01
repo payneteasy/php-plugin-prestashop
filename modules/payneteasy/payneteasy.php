@@ -26,7 +26,7 @@ class PaynetEasy extends PaymentModule
     {
         $this->name            = 'payneteasy';
         $this->tab             = 'payments_gateways';
-        $this->version         = '1.1.5';
+        $this->version         = '1.1.6';
         $this->author          = 'Artem Ponomarenko';
         $this->currencies_mode = 'radio';
         $this->submit_action   = 'submit_' . $this->name;
@@ -412,6 +412,18 @@ class PaynetEasy extends PaymentModule
         if (!in_array('return_token', $columns))
         {
             $db->execute('ALTER TABLE `' . $table . '` ADD `return_token` char(64) DEFAULT NULL');
+        }
+
+        // The payment form of an attempt and its start time: a repeated start of the
+        // payment opens the same form instead of a new sale
+        if (!in_array('redirect_url', $columns))
+        {
+            $db->execute('ALTER TABLE `' . $table . '` ADD `redirect_url` varchar(1024) DEFAULT NULL');
+        }
+
+        if (!in_array('created', $columns))
+        {
+            $db->execute('ALTER TABLE `' . $table . '` ADD `created` int(10) unsigned DEFAULT NULL');
         }
 
         $checked = true;

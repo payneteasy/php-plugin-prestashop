@@ -42,7 +42,9 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             return;
         }
 
-        $return_params = array('id_cart' => $prestashop_cart->id, 'key' => $prestashop_cart->secure_key);
+        // Each payment has its own random token: the gateway links carry it instead of the cart secure key
+        $return_token  = bin2hex(random_bytes(32));
+        $return_params = array('id_cart' => $prestashop_cart->id, 'token' => $return_token);
         $return_url = $this->context->link
             ->getModuleLink('payneteasy', 'finishsale', $return_params, true);
         // The gateway server calls its own address: it is answered at once, without a redirect
@@ -52,7 +54,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         try
         {
             $paynet_response = $payment_aggregate->startSale($prestashop_cart, $return_url, $callback_url);
-            $this->savePaynetPayment($paynet_response, $prestashop_cart);
+            $this->savePaynetPayment($paynet_response, $prestashop_cart, $return_token);
         }
         catch (Exception $ex)
         {
@@ -113,8 +115,9 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
      *
      * @param       Response        $paynet_response        Response from PaynetEasy server.
      * @param       Cart            $prestashop_cart        Prestashop cart object.
+     * @param       string          $return_token           Random token of this payment, checked on return.
      */
-    protected function savePaynetPayment(Response $paynet_response, Cart $prestashop_cart)
+    protected function savePaynetPayment(Response $paynet_response, Cart $prestashop_cart, $return_token)
     {
         Payneteasy::ensurePaymentColumns();
 
@@ -124,6 +127,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             'id_prestashop_cart' => (int) $prestashop_cart->id,
             'amount'             => number_format((float) $prestashop_cart->getOrderTotal(), 2, '.', ''),
             'currency'           => pSQL(Currency::getCurrencyInstance($prestashop_cart->id_currency)->iso_code),
+            'return_token'       => pSQL($return_token),
         ));
     }
 
@@ -135,8 +139,8 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
     protected function displayTechnicalError(Exception $ex)
     {
         PrestaShopLogger::addLog(
-            'PaynetEasy: payment for cart ' . (int) $this->context->cart->id . ' was not started: ' .
-            Tools::substr(preg_replace('/\s+/', ' ', strip_tags($ex->getMessage())), 0, 500),
+            // Only the exception class is logged: exception messages can contain customer data
+            'PaynetEasy: payment for cart ' . (int) $this->context->cart->id . ' was not started: ' . get_class($ex),
             3
         );
         $this->context->smarty->assign('error_message', $this->module->l('Technical error occured'));

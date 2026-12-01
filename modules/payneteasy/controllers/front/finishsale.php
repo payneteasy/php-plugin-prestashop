@@ -40,7 +40,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             $request = array_merge($_GET, $_POST);
             $query   = array();
 
-            foreach (array('id_cart', 'key', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
+            foreach (array('id_cart', 'token', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
                            'merchant-order-id', 'control', 'merchant_control', 'amount', 'type',
                            'error_message', 'error-message', 'error_code', 'error-code') as $field)
             {
@@ -93,14 +93,14 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $prestashop_cart = new Cart((is_string($id_cart) && ctype_digit($id_cart)) ? (int) $id_cart : 0);
         $paynet_response = new CallbackResponse($_REQUEST);
 
-        // The return link carries the cart secure key: only the cart owner can finish the sale
+        // The return link carries the token of this payment: only the payment started by the shop can be finished
         try
         {
             $paynet_payment = $this->validatePaymentData($prestashop_cart, $paynet_response);
         }
         catch (Exception $ex)
         {
-            $this->logError($ex->getMessage());
+            $this->logError('Payment data not valid: ' . get_class($ex), null, null, $paynet_response);
             return $this->displayResult($is_callback, false, 'Invalid payment data received.');
         }
 
@@ -119,7 +119,8 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 $paynet_response,
                 $paynet_payment['id_paynet_payment'],
                 $paynet_payment['amount'],
-                $is_callback
+                $is_callback,
+                $paynet_payment['currency']
             );
         }
         catch (Exception $ex)
@@ -130,7 +131,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 ||  $ex instanceof ValidationException
                 ||  $paynet_response->getStatus() !== 'error')
             {
-                $this->logError($ex->getMessage(), $prestashop_cart, $paynet_payment);
+                $this->logError('Payment is not confirmed: ' . get_class($ex), $prestashop_cart, $paynet_payment, $paynet_response);
                 return $this->displayResult($is_callback, false, 'Payment is not confirmed.');
             }
 
@@ -140,7 +141,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         // Here the payment result is validated and final: approved, declined, filtered or error
         if (!$this->lockCart($prestashop_cart))
         {
-            $this->logError('Can not lock the cart', $prestashop_cart, $paynet_payment);
+            $this->logError('Can not lock the cart', $prestashop_cart, $paynet_payment, $paynet_response);
             return $this->displayResult($is_callback, false, 'Payment is not confirmed.');
         }
 
@@ -200,12 +201,6 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             throw new Exception('Can not found cart with given id.');
         }
 
-        $key = Tools::getValue('key');
-        if (!is_string($key) || $key === '' || !hash_equals((string) $prestashop_cart->secure_key, $key))
-        {
-            throw new Exception('Can not found cart with given id.');
-        }
-
         $paynet_payment_id = $paynet_response->getPaymentPaynetId();
         if (!is_string($paynet_payment_id) || !ctype_digit($paynet_payment_id) || strlen($paynet_payment_id) > 18)
         {
@@ -218,7 +213,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         Payneteasy::ensurePaymentColumns();
 
         $saved_paynet_payment = Db::getInstance()->getRow("
-            SELECT `id_paynet_payment`, `amount`, `currency` FROM `" . _DB_PREFIX_ . "paynet_payments`
+            SELECT `id_paynet_payment`, `amount`, `currency`, `return_token` FROM `" . _DB_PREFIX_ . "paynet_payments`
             WHERE `id_paynet_payment` = {$paynet_payment_id} AND `id_prestashop_cart` = {$prestashop_cart_id}
         ", false);
 
@@ -227,7 +222,23 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             throw new Exception('Can not found cart with given id.');
         }
 
-        return $saved_paynet_payment;
+        // The token of this payment is compared in constant time
+        $token       = Tools::getValue('token');
+        $saved_token = (string) $saved_paynet_payment['return_token'];
+
+        if (    !is_string($token)
+            ||  !preg_match('/^[0-9a-f]{64}$/', $token)
+            ||  $saved_token === ''
+            ||  !hash_equals($saved_token, $token))
+        {
+            throw new Exception('Can not found cart with given id.');
+        }
+
+        return array(
+            'id_paynet_payment' => $saved_paynet_payment['id_paynet_payment'],
+            'amount'            => $saved_paynet_payment['amount'],
+            'currency'          => $saved_paynet_payment['currency'],
+        );
     }
 
     /**
@@ -355,13 +366,12 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             $order_comment .= ": {$error_message}";
         }
 
-        // If now set status 'PS_OS_ERROR', transaction will not be saved.
-        // But because assigned amount '0' and status 'PS_OS_PAYMENT', transaction will be saved
-        // and displayed with warning in admin control panel.
+        // A declined or failed payment never creates a paid order: the order is created
+        // in the failure state with no paid amount
         $this->createOrder(
             $prestashop_cart,
             $paynet_response,
-            Configuration::get('PS_OS_PAYMENT'),
+            Configuration::get('PS_OS_ERROR'),
             0,
             $order_comment
         );
@@ -482,13 +492,15 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
     }
 
     /**
-     * Writes a short error message to the shop log (no request data).
+     * Writes a short reason to the shop log. Customer and card data are never logged:
+     * only the reason, the cart and payment ids and the gateway status.
      *
-     * @param       string      $message                Error text.
-     * @param       Cart        $prestashop_cart        Prestashop cart object.
-     * @param       array       $paynet_payment         Payment started by the shop.
+     * @param       string                  $reason                 Short reason (no exception messages).
+     * @param       Cart                    $prestashop_cart        Prestashop cart object.
+     * @param       array                   $paynet_payment         Payment started by the shop.
+     * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
      */
-    protected function logError($message, $prestashop_cart = null, $paynet_payment = null)
+    protected function logError($reason, $prestashop_cart = null, $paynet_payment = null, $paynet_response = null)
     {
         $prefix = 'PaynetEasy';
 
@@ -507,7 +519,12 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             $prefix .= ', payment ' . (int) $paynet_payment['id_paynet_payment'];
         }
 
-        $message = preg_replace('/[^\x20-\x7E]+|[<>{}]/', ' ', (string) $message);
+        if ($paynet_response)
+        {
+            $prefix .= ', status ' . preg_replace('/[^a-z_-]+/i', '', (string) $paynet_response->getStatus());
+        }
+
+        $message = preg_replace('/[^\x20-\x7E]+|[<>{}]/', ' ', (string) $reason);
 
         PrestaShopLogger::addLog($prefix . ': ' . Tools::substr($message, 0, 500), 3);
     }

@@ -127,7 +127,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
 
     /**
      * The payment form of the latest attempt of the cart, if it was started less than
-     * OPEN_FORM_SECONDS ago.
+     * OPEN_FORM_SECONDS ago for the current amount and currency of the cart.
      *
      * @param       Cart        $prestashop_cart        Prestashop cart object.
      *
@@ -138,13 +138,22 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         Payneteasy::ensurePaymentColumns();
 
         $row = Db::getInstance()->getRow('
-            SELECT `redirect_url`, `created` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            SELECT `redirect_url`, `created`, `amount`, `currency` FROM `' . _DB_PREFIX_ . 'paynet_payments`
             WHERE `id_prestashop_cart` = ' . (int) $prestashop_cart->id . '
             ORDER BY `id_paynet_payment` DESC
         ', false);
 
         $url = is_array($row) ? (string) $row['redirect_url'] : '';
         if ($url === '' || strpos($url, 'https://') !== 0 || time() - (int) $row['created'] > self::OPEN_FORM_SECONDS)
+        {
+            return '';
+        }
+
+        // Only a form for the current cart: after the cart has changed, the old form
+        // would charge the old amount and the order could not be paid by it
+        $total    = number_format((float) $prestashop_cart->getOrderTotal(), 2, '.', '');
+        $currency = (string) Currency::getCurrencyInstance($prestashop_cart->id_currency)->iso_code;
+        if ((string) $row['amount'] !== $total || strtoupper((string) $row['currency']) !== strtoupper($currency))
         {
             return '';
         }

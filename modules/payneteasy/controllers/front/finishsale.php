@@ -56,11 +56,60 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 $this->context->cookie->disallowWriting();
             }
 
-            header('Location: ' . $this->context->link->getModuleLink('payneteasy', 'finishsale', $query, true), true, 303);
+            // The fields (with the signature and the payment token) are kept on the server
+            // for a few minutes: the address of the GET carries only a random key, so they
+            // do not go to the access logs of the web server
+            $key = bin2hex(random_bytes(16));
+            $stored = @file_put_contents(self::returnFile($key), json_encode($query));
+            $target = $stored !== false ? array('r' => $key) : $query;
+
+            header('Location: ' . $this->context->link->getModuleLink('payneteasy', 'finishsale', $target, true), true, 303);
             exit;
         }
 
+        // The customer return redirected above: take its fields back
+        $key = isset($_GET['r']) && is_string($_GET['r']) ? $_GET['r'] : '';
+        if (preg_match('/^[0-9a-f]{32}$/', $key))
+        {
+            $file = self::returnFile($key);
+            $data = is_file($file) && filemtime($file) > time() - self::RETURN_TTL ? json_decode((string) @file_get_contents($file), true) : null;
+            @unlink($file);
+            if (is_array($data))
+            {
+                $_GET = array_merge($_GET, $data);
+            }
+        }
+
+        // Old kept returns are removed now and then
+        if (mt_rand(1, 50) === 1)
+        {
+            foreach ((array) glob(_PS_CACHE_DIR_ . 'payneteasy_return_*.json') as $old)
+            {
+                if (is_file($old) && filemtime($old) < time() - self::RETURN_TTL)
+                {
+                    @unlink($old);
+                }
+            }
+        }
+
         parent::init();
+    }
+
+    /**
+     * Seconds the fields of a customer return are kept on the server.
+     */
+    const RETURN_TTL = 600;
+
+    /**
+     * File of the kept fields of a customer return.
+     *
+     * @param       string      $key        Random key of the return
+     *
+     * @return      string
+     */
+    protected static function returnFile($key)
+    {
+        return _PS_CACHE_DIR_ . 'payneteasy_return_' . $key . '.json';
     }
 
     /**
@@ -91,7 +140,8 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $is_callback = $this->isServerCallback();
         $id_cart = Tools::getValue('id_cart');
         $prestashop_cart = new Cart((is_string($id_cart) && ctype_digit($id_cart)) ? (int) $id_cart : 0);
-        $paynet_response = new CallbackResponse($_REQUEST);
+        // Only the request fields: $_REQUEST may hold cookies too
+        $paynet_response = new CallbackResponse(array_merge($_GET, $_POST));
 
         // The return link carries the token of this payment: only the payment started by the shop can be finished
         try
@@ -108,10 +158,11 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
 
         try
         {
-            // The server callback is sent for other operations too: only the sale is processed here
+            // The server callback is sent for other operations too (reversal, chargeback): only
+            // the sale is processed here, the others are answered OK so they are not repeated
             if ($is_callback && $paynet_response->getType() !== 'sale')
             {
-                throw new Exception('Not a sale callback');
+                return $this->displayResult(true, true);
             }
 
             $payment_aggregate->finishSale(

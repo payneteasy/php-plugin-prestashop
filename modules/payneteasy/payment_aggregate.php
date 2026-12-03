@@ -219,21 +219,27 @@ class PaymentAggregate
             $paynet_address->setState($prestashop_state->iso_code);
         }
 
-        if (Validate::isPhoneNumber($prestashop_address->phone))
+        // The gateway takes a phone of 6-15 digits and + - ( ) and spaces: a customer
+        // with a mobile phone only, or a phone written with dots, can still pay
+        $phone = self::gatewayPhone($prestashop_address->phone);
+        $cell  = self::gatewayPhone($prestashop_address->phone_mobile);
+
+        if ($phone !== '' || $cell !== '')
         {
-            $paynet_address->setPhone($prestashop_address->phone);
+            $paynet_address->setPhone($phone !== '' ? $phone : $cell);
         }
 
-        if (Validate::isPhoneNumber($prestashop_address->phone_mobile))
+        if ($cell !== '')
         {
-            $paynet_address->setCellPhone($prestashop_address->phone_mobile);
+            $paynet_address->setCellPhone($cell);
         }
 
+        // Address and city up to 50 characters, postcode up to 10: the limits of the gateway
         $paynet_address
             ->setCountry($prestashop_country->iso_code)
-            ->setCity($prestashop_address->city)
-            ->setFirstLine($prestashop_address->address1)
-            ->setZipCode($prestashop_address->postcode)
+            ->setCity(self::cut($prestashop_address->city, 50))
+            ->setFirstLine(self::cut($prestashop_address->address1, 50))
+            ->setZipCode(self::cut($prestashop_address->postcode, 10))
         ;
 
         return $paynet_address;
@@ -284,6 +290,42 @@ class PaymentAggregate
     private function l($phrase)
     {
         return $this->module->l($phrase);
+    }
+
+    /**
+     * The phone in the form the gateway takes, or an empty string.
+     *
+     * @param       string      $phone      Phone of the address
+     *
+     * @return      string
+     */
+    protected static function gatewayPhone($phone)
+    {
+        $phone = trim((string) $phone);
+        $digits = preg_replace('/\D+/', '', $phone);
+        if ($digits === '')
+        {
+            return '';
+        }
+
+        $phone = (strpos($phone, '+') === 0 ? '+' : '') . $digits;
+
+        return strlen($phone) >= 6 && strlen($phone) <= 15 ? $phone : '';
+    }
+
+    /**
+     * The text cut to the given number of characters.
+     *
+     * @param       string      $text
+     * @param       integer     $length
+     *
+     * @return      string
+     */
+    protected static function cut($text, $length)
+    {
+        $text = trim((string) $text);
+
+        return function_exists('mb_substr') ? mb_substr($text, 0, $length, 'UTF-8') : substr($text, 0, $length);
     }
 }
 

@@ -26,7 +26,7 @@ class PaynetEasy extends PaymentModule
     {
         $this->name            = 'payneteasy';
         $this->tab             = 'payments_gateways';
-        $this->version         = '1.1.7';
+        $this->version         = '1.1.8';
         $this->author          = 'Artem Ponomarenko';
         $this->currencies_mode = 'radio';
         $this->submit_action   = 'submit_' . $this->name;
@@ -50,7 +50,14 @@ class PaynetEasy extends PaymentModule
             return false;
         }
 
-        if (!$this->registerHooks(array('displayPayment', 'displayPaymentReturn')))
+        // PrestaShop 1.7+ lists the payment methods by paymentOptions, 1.6 by displayPayment
+        $hooks = array('displayPayment', 'displayPaymentReturn');
+        if (version_compare(_PS_VERSION_, '1.7', '>='))
+        {
+            $hooks[] = 'paymentOptions';
+        }
+
+        if (!$this->registerHooks($hooks))
         {
             return false;
         }
@@ -139,6 +146,28 @@ class PaynetEasy extends PaymentModule
     }
 
     /**
+     * The payment option of the checkout of PrestaShop 1.7+: it starts the payment form.
+     *
+     * @param       array       $params     Hook parameters
+     *
+     * @return      array       Payment options
+     */
+    public function hookPaymentOptions($params)
+    {
+        if (!$this->active || !class_exists('PrestaShop\\PrestaShop\\Core\\Payment\\PaymentOption'))
+        {
+            return array();
+        }
+
+        $option = new \PrestaShop\PrestaShop\Core\Payment\PaymentOption();
+        $option->setModuleName($this->name)
+               ->setCallToActionText($this->l('Pay by card (PaynetEasy)'))
+               ->setAction($this->context->link->getModuleLink($this->name, 'startsale', array(), true));
+
+        return array($option);
+    }
+
+    /**
      * Display success message after payment.
      *
      * @return      string      Success message html.
@@ -214,7 +243,7 @@ class PaynetEasy extends PaymentModule
                 'input'  => array(
                     $this->configTextField($helper, 'PAYNETEASY_END_POINT', 'End point'),
                     $this->configTextField($helper, 'PAYNETEASY_LOGIN', 'Login'),
-                    $this->configTextField($helper, 'PAYNETEASY_SIGNING_KEY', 'Signing key'),
+                    $this->configKeyField($helper, 'PAYNETEASY_SIGNING_KEY', 'Signing key'),
                     $this->configTextField($helper, 'PAYNETEASY_SANDBOX_GATEWAY', 'Sandbox gateway url'),
                     $this->configTextField($helper, 'PAYNETEASY_PRODUCTION_GATEWAY', 'Production gateway url'),
                     $this->configRadioField($helper, 'PAYNETEASY_GATEWAY_MODE', 'Gateway mode', array('sandbox', 'production'))
@@ -239,6 +268,14 @@ class PaynetEasy extends PaymentModule
     {
         foreach ($config_keys as $config_key)
         {
+            // The form does not show the saved key: an empty field keeps it
+            if (    $config_key === 'PAYNETEASY_SIGNING_KEY'
+                &&  trim((string) Tools::getValue($config_key, '')) === ''
+                &&  (string) Configuration::get($config_key) !== '')
+            {
+                continue;
+            }
+
             if (!Configuration::updateValue($config_key, Tools::getValue($config_key, '')))
             {
                 return false;
@@ -345,6 +382,30 @@ class PaynetEasy extends PaymentModule
                 );
             },
             $options)
+        );
+    }
+
+    /**
+     * Creates the field of the signing key: a password field without the saved value.
+     *
+     * @param       HelperForm      $helper             Form helper.
+     * @param       string          $config_key         Configuration key.
+     * @param       string          $field_label        Field label.
+     *
+     * @return      array           Form field.
+     */
+    protected function configKeyField(HelperForm $helper, $config_key, $field_label)
+    {
+        $saved = (string) Configuration::get($config_key) !== '';
+        $helper->fields_value[$config_key] = '';
+
+        return array(
+            'type'     => 'password',
+            'label'    => $this->l($field_label),
+            'name'     => $config_key,
+            'size'     => 50,
+            'required' => !$saved,
+            'desc'     => $saved ? $this->l('A key is saved: leave the field empty to keep it.') : ''
         );
     }
 

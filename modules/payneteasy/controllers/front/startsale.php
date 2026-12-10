@@ -73,8 +73,14 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         }
         catch (Exception $ex)
         {
-            // Nothing was paid: the cart is kept, so the customer can try again
-            return $this->displayTechnicalError($ex);
+            // Nothing was paid: the cart is kept, so the customer can try again. Data of the
+            // customer that did not pass the checks (e.g. no phone or postcode) is named.
+            return $this->displayTechnicalError(
+                $ex,
+                $ex instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+                    ? $this->module->l('The payment could not be started. Please check the phone number, postcode and address in your billing address and try again, or try again later.')
+                    : ''
+            );
         }
 
         Tools::redirectLink($paynet_response->getRedirectUrl());
@@ -107,10 +113,25 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             return false;
         }
 
-        // PrestaShop 1.7+ lists the payment modules by a hook this module does not use
+        // PrestaShop 1.7+ lists the payment modules by the hook paymentOptions: the module is
+        // available when the shop lists it for this cart (country, currency, customer group).
+        // A shop that has not registered the hook yet (module not upgraded) keeps the old behaviour.
         if (version_compare(_PS_VERSION_, '1.7', '>='))
         {
-            return true;
+            if (!method_exists('Hook', 'isModuleRegisteredOnHook') || !Hook::isModuleRegisteredOnHook($this->module, 'paymentOptions', (int) $this->context->shop->id))
+            {
+                return true;
+            }
+
+            foreach ((array) Hook::getHookModuleExecList('paymentOptions') as $listed)
+            {
+                if (isset($listed['module']) && $listed['module'] == $this->module->name)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // Country, currency and customer group restrictions of the module
@@ -173,7 +194,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         Payneteasy::ensurePaymentColumns();
 
         // The amount and currency sent to the gateway: the order is created with them
-        Db::getInstance()->insert('paynet_payments', array(
+        $saved = Db::getInstance()->insert('paynet_payments', array(
             'id_paynet_payment'  => (int) $paynet_response->getPaymentPaynetId(),
             'id_prestashop_cart' => (int) $prestashop_cart->id,
             'amount'             => number_format((float) $prestashop_cart->getOrderTotal(), 2, '.', ''),
@@ -182,21 +203,30 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             'redirect_url'       => pSQL(substr((string) $paynet_response->getRedirectUrl(), 0, 1024)),
             'created'            => time(),
         ));
+
+        // A payment the shop can not find again could not be finished: the customer is not sent to pay it
+        if (!$saved)
+        {
+            throw new Exception('The payment of the cart was not saved');
+        }
     }
 
     /**
      * Displays message about occured technical error.
      *
-     * @param       Exception       $ex     Error cause.
+     * @param       Exception       $ex             Error cause.
+     * @param       string          $customer_text  Text for the customer, empty for the general one.
      */
-    protected function displayTechnicalError(Exception $ex)
+    protected function displayTechnicalError(Exception $ex, $customer_text = '')
     {
+        $customer_text = $customer_text !== '' ? $customer_text : $this->module->l('Technical error occured');
+
         PrestaShopLogger::addLog(
             // Only the exception class is logged: exception messages can contain customer data
             'PaynetEasy: payment for cart ' . (int) $this->context->cart->id . ' was not started: ' . get_class($ex),
             3
         );
-        $this->context->smarty->assign('error_message', $this->module->l('Technical error occured'));
+        $this->context->smarty->assign('error_message', $customer_text);
 
 		// No order was created: the customer session and the cart are kept
 		if ($this->context->customer->is_guest)
@@ -212,7 +242,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         if (version_compare(_PS_VERSION_, '1.7', '>=') && method_exists($this, 'redirectWithNotifications'))
         {
             $message = $this->context->smarty->getTemplateVars('error_message');
-            $this->errors[] = is_string($message) && $message !== '' ? $message : $this->module->l('Technical error occured');
+            $this->errors[] = is_string($message) && $message !== '' ? $message : $customer_text;
             $this->redirectWithNotifications($this->context->link->getPageLink('order', true));
             return;
         }

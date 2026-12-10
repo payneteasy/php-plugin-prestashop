@@ -26,7 +26,7 @@ class PaynetEasy extends PaymentModule
     {
         $this->name            = 'payneteasy';
         $this->tab             = 'payments_gateways';
-        $this->version         = '1.1.8';
+        $this->version         = '1.1.9';
         $this->author          = 'Artem Ponomarenko';
         $this->currencies_mode = 'radio';
         $this->submit_action   = 'submit_' . $this->name;
@@ -198,9 +198,15 @@ class PaynetEasy extends PaymentModule
 			`amount` decimal(20,2) DEFAULT NULL,
 			`currency` char(3) DEFAULT NULL,
 			`return_token` char(64) DEFAULT NULL,
+			`redirect_url` varchar(1024) DEFAULT NULL,
+			`created` int(10) unsigned DEFAULT NULL,
+			`return_key` char(32) DEFAULT NULL,
+			`return_data` text DEFAULT NULL,
+			`return_at` int(10) unsigned DEFAULT NULL,
 			PRIMARY KEY (`id_paynet_payment`),
             INDEX (`id_prestashop_cart`),
-            INDEX (`id_prestashop_order`)
+            INDEX (`id_prestashop_order`),
+            INDEX (`return_key`)
 		) ENGINE=' . _MYSQL_ENGINE_ . ' DEFAULT CHARSET=utf8');
     }
 
@@ -485,6 +491,12 @@ class PaynetEasy extends PaymentModule
         if (!in_array('created', $columns))
         {
             $db->execute('ALTER TABLE `' . $table . '` ADD `created` int(10) unsigned DEFAULT NULL');
+        }
+
+        // The fields of a customer return kept for a few minutes (see finishsale)
+        if (!in_array('return_key', $columns))
+        {
+            $db->execute('ALTER TABLE `' . $table . '` ADD `return_key` char(32) DEFAULT NULL, ADD `return_data` text DEFAULT NULL, ADD `return_at` int(10) unsigned DEFAULT NULL, ADD INDEX (`return_key`)');
         }
 
         $checked = true;

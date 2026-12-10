@@ -82,6 +82,8 @@ class PaymentAggregate
     public function finishSale(Cart $prestashop_cart, CallbackResponse $callback, $paynet_payment_id, $amount = null, $server_callback = false, $currency = null)
     {
         $payment_processor  = new PaymentProcessor;
+        // A signed result "error" ends with an exception: finishsale handles it as a failed payment
+        $payment_processor->setErrorCallbackThrows(true);
         $paynet_transaction = $this->getPaynetTransaction($prestashop_cart);
 
         // The callback is compared with the data of the started payment, not with the request

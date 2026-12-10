@@ -35,8 +35,8 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         if (    !$this->isServerCallback()
             &&  isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
         {
-            // Only the fields that are checked go to the query: the other gateway
-            // fields (card and customer data) are not needed
+            // Only the fields that are checked are kept: the other gateway fields (card and
+            // customer data) are not needed. A value is short.
             $request = array_merge($_GET, $_POST);
             $query   = array();
 
@@ -46,7 +46,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             {
                 if (isset($request[$field]) && is_scalar($request[$field]))
                 {
-                    $query[$field] = (string) $request[$field];
+                    // Printable ASCII only: the checked fields are such, and the text of an error
+                    // is not cut in the middle of a character
+                    $query[$field] = substr(preg_replace('/[^\x20-\x7E]+/', '', (string) $request[$field]), 0, 512);
                 }
             }
 
@@ -56,39 +58,26 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 $this->context->cookie->disallowWriting();
             }
 
-            // The fields (with the signature and the payment token) are kept on the server
-            // for a few minutes: the address of the GET carries only a random key, so they
-            // do not go to the access logs of the web server
-            $key = bin2hex(random_bytes(16));
-            $stored = @file_put_contents(self::returnFile($key), json_encode($query));
-            $target = $stored !== false ? array('r' => $key) : $query;
+            // The fields (with the signature and the payment token) are kept in the payment
+            // row for a few minutes: the address of the GET carries only a random key, so they
+            // do not go to the access logs of the web server. Only a request with the token
+            // of a payment started by the shop is kept: an anonymous request writes nothing.
+            $key    = $this->keepReturnFields($query);
+            $target = $key !== '' ? array('r' => $key) : array();
 
             header('Location: ' . $this->context->link->getModuleLink('payneteasy', 'finishsale', $target, true), true, 303);
             exit;
         }
 
-        // The customer return redirected above: take its fields back
+        // The customer return redirected above: take its fields back. They stay until they
+        // expire, so a reload of the page works as well.
         $key = isset($_GET['r']) && is_string($_GET['r']) ? $_GET['r'] : '';
         if (preg_match('/^[0-9a-f]{32}$/', $key))
         {
-            $file = self::returnFile($key);
-            $data = is_file($file) && filemtime($file) > time() - self::RETURN_TTL ? json_decode((string) @file_get_contents($file), true) : null;
-            @unlink($file);
+            $data = $this->takeReturnFields($key);
             if (is_array($data))
             {
                 $_GET = array_merge($_GET, $data);
-            }
-        }
-
-        // Old kept returns are removed now and then
-        if (mt_rand(1, 50) === 1)
-        {
-            foreach ((array) glob(_PS_CACHE_DIR_ . 'payneteasy_return_*.json') as $old)
-            {
-                if (is_file($old) && filemtime($old) < time() - self::RETURN_TTL)
-                {
-                    @unlink($old);
-                }
             }
         }
 
@@ -101,15 +90,93 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
     const RETURN_TTL = 600;
 
     /**
-     * File of the kept fields of a customer return.
+     * Keeps the fields of a customer return in the row of its payment.
      *
-     * @param       string      $key        Random key of the return
+     * @param       array       $query      Fields of the return.
      *
-     * @return      string
+     * @return      string      Random key of the kept fields, empty if the fields were not kept.
      */
-    protected static function returnFile($key)
+    protected function keepReturnFields(array $query)
     {
-        return _PS_CACHE_DIR_ . 'payneteasy_return_' . $key . '.json';
+        $cart_id    = isset($query['id_cart']) ? $query['id_cart'] : '';
+        // The same order of the fields as the library takes the payment id
+        $paynet_id  = isset($query['orderid']) ? $query['orderid'] : (isset($query['paynet-order-id']) ? $query['paynet-order-id'] : '');
+        $token      = isset($query['token']) ? $query['token'] : '';
+
+        if (    !ctype_digit((string) $cart_id) || !ctype_digit((string) $paynet_id) || strlen($paynet_id) > 18
+            ||  !preg_match('/^[0-9a-f]{64}$/', (string) $token))
+        {
+            return '';
+        }
+
+        Payneteasy::ensurePaymentColumns();
+
+        $paynet_id = (int) $paynet_id;
+        $cart_id   = (int) $cart_id;
+        $where = '`id_paynet_payment` = ' . $paynet_id . ' AND `id_prestashop_cart` = ' . $cart_id;
+        $row   = Db::getInstance()->getRow('
+            SELECT `return_token`, `return_key`, `return_at` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE ' . $where, false);
+        $saved = is_array($row) ? (string) $row['return_token'] : '';
+
+        if ($saved === '' || !hash_equals($saved, $token))
+        {
+            return '';
+        }
+
+        // Fields that are kept longer than their time are cleared
+        Db::getInstance()->execute('
+            UPDATE `' . _DB_PREFIX_ . 'paynet_payments`
+            SET `return_key` = NULL, `return_data` = NULL, `return_at` = NULL
+            WHERE `return_at` < ' . (int) (time() - self::RETURN_TTL));
+
+        // A sensible return failed from here on: say so in the log
+        $json = json_encode($query);
+        if (!is_string($json))
+        {
+            $this->logError('The fields of the customer return were not kept', null, null, null);
+            return '';
+        }
+
+        // A second return of the same payment (double click, a repeated POST) keeps the key of
+        // the first one: its address still works
+        $key = (string) $row['return_key'];
+        if (!preg_match('/^[0-9a-f]{32}$/', $key) || (int) $row['return_at'] <= time() - self::RETURN_TTL)
+        {
+            $key = bin2hex(random_bytes(16));
+        }
+
+        $ok = Db::getInstance()->update(
+            'paynet_payments',
+            array('return_key' => pSQL($key), 'return_data' => pSQL($json, true), 'return_at' => time()),
+            $where
+        );
+
+        if (!$ok)
+        {
+            $this->logError('The fields of the customer return were not kept', null, null, null);
+        }
+
+        return $ok ? $key : '';
+    }
+
+    /**
+     * Fields of a customer return kept by keepReturnFields().
+     *
+     * @param       string      $key        Random key of the kept fields.
+     *
+     * @return      array|null
+     */
+    protected function takeReturnFields($key)
+    {
+        Payneteasy::ensurePaymentColumns();
+
+        $json = Db::getInstance()->getValue('
+            SELECT `return_data` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `return_key` = \'' . pSQL($key) . '\' AND `return_at` > ' . (int) (time() - self::RETURN_TTL), false);
+        $data = is_string($json) ? json_decode($json, true) : null;
+
+        return is_array($data) ? $data : null;
     }
 
     /**
@@ -362,19 +429,41 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $prestashop_order = new Order((int) $prestashop_order_id);
         $paynet_payment_id = (int) $paynet_response->getPaymentPaynetId();
 
-        if (    !Validate::isLoadedObject($prestashop_order)
-            ||  $prestashop_order->module !== $this->module->name)
+        if (!Validate::isLoadedObject($prestashop_order))
         {
             return;
         }
 
-        // This payment is already recorded for the order
+        // The cart was ordered with another payment method: this approved payment is not
+        // part of that order, the merchant is told to check and refund it
+        if ($prestashop_order->module !== $this->module->name)
+        {
+            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
+            return;
+        }
+
+        // This payment is already recorded for the order; another recorded payment means
+        // that this one is an extra payment
+        $has_other_payment = false;
         foreach ($prestashop_order->getOrderPaymentCollection() as $order_payment)
         {
-            if ((string) $order_payment->transaction_id === (string) $paynet_payment_id && (float) $order_payment->amount > 0)
+            if ((float) $order_payment->amount <= 0)
+            {
+                continue;
+            }
+
+            if ((string) $order_payment->transaction_id === (string) $paynet_payment_id)
             {
                 return;
             }
+
+            $has_other_payment = true;
+        }
+
+        if ($has_other_payment)
+        {
+            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
+            return;
         }
 
         // Another approved payment of the cart came after the order was created with its

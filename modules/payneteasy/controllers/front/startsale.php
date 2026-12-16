@@ -219,7 +219,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
      */
     protected function displayTechnicalError(Exception $ex, $customer_text = '')
     {
-        $customer_text = $customer_text !== '' ? $customer_text : $this->module->l('Technical error occured');
+        $customer_text = $customer_text !== '' ? $customer_text : $this->module->l('The payment could not be started. Please try again later or choose another payment method.');
 
         PrestaShopLogger::addLog(
             // Only the exception class is logged: exception messages can contain customer data

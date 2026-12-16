@@ -90,6 +90,14 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
     const RETURN_TTL = 600;
 
     /**
+     * Times the page of a payment that is not finished opens itself again, every
+     * WAIT_SECONDS seconds; then the customer sees that the result is not known yet
+     */
+    const MAX_WAIT_PAGES = 12;
+
+    const WAIT_SECONDS = 10;
+
+    /**
      * Keeps the fields of a customer return in the row of its payment.
      *
      * @param       array       $query      Fields of the return.
@@ -209,6 +217,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $prestashop_cart = new Cart((is_string($id_cart) && ctype_digit($id_cart)) ? (int) $id_cart : 0);
         // Only the request fields: $_REQUEST may hold cookies too
         $paynet_response = new CallbackResponse(array_merge($_GET, $_POST));
+        // A request with the signature of the gateway: a failure to process it now is
+        // temporary and the result may still come
+        $is_signed = $payment_aggregate->isSignedRequest($prestashop_cart, $paynet_response);
 
         // The return link carries the token of this payment: only the payment started by the shop can be finished
         try
@@ -218,7 +229,20 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         catch (Exception $ex)
         {
             $this->logError('Payment data not valid: ' . get_class($ex), null, null, $paynet_response);
-            return $this->displayResult($is_callback, false, 'Invalid payment data received.');
+            if ($is_callback)
+            {
+                // The payment table could not be read now: a signed notification comes again
+                $db_failure = $ex instanceof PrestaShopDatabaseException || $ex instanceof PDOException;
+                return $this->displayResult(true, false, null, $is_signed && $db_failure);
+            }
+            // Not a payment started by the shop for this cart: only the customer of the cart gets
+            // the page (an old link of a payment that may be paid), and the merchant is told
+            if (    !Validate::isLoadedObject($prestashop_cart)
+                ||  (int) $prestashop_cart->id_customer !== (int) $this->context->customer->id)
+            {
+                Tools::redirect('index.php');
+            }
+            return $this->displayMessage(false, true, $prestashop_cart);
         }
 
         $error_message = null;
@@ -249,18 +273,41 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 ||  $ex instanceof ValidationException
                 ||  $paynet_response->getStatus() !== 'error')
             {
-                $this->logError('Payment is not confirmed: ' . get_class($ex), $prestashop_cart, $paynet_payment, $paynet_response);
-                return $this->displayResult($is_callback, false, 'Payment is not confirmed.');
+                $temporary = $is_signed && $payment_aggregate->isTemporaryFailure($ex);
+                $this->logError('Payment is not confirmed: ' . get_class($ex) . ($temporary ? ', the result may still come' : ''),
+                                $prestashop_cart, $paynet_payment, $paynet_response);
+                if ($is_callback)
+                {
+                    // The gateway repeats the notification that the shop could not process now
+                    return $this->displayResult(true, false, null, $temporary);
+                }
+                // The result may have come with the gateway notification already
+                if ($temporary && ($prestashop_order_id = $this->getResultOrderId($prestashop_cart, $paynet_payment['id_paynet_payment'])))
+                {
+                    return $this->displayOrderResult($prestashop_cart, $prestashop_order_id);
+                }
+                // The payment may exist: the customer waits for the result, a new payment is not offered
+                return $temporary ? $this->displayMessage(true, true, $prestashop_cart)
+                                  : $this->displayMessage(false, $is_signed, $prestashop_cart);
             }
 
             $error_message = $ex->getMessage();
+        }
+
+        // The customer came back before the payment was finished: nothing is created yet.
+        // The order of the cart is created by the gateway notification with the result.
+        if (!$is_callback && $paynet_response->isProcessing())
+        {
+            $prestashop_order_id = $this->getResultOrderId($prestashop_cart, $paynet_payment['id_paynet_payment']);
+            return $prestashop_order_id ? $this->displayOrderResult($prestashop_cart, $prestashop_order_id)
+                                        : $this->displayMessage(true, true, $prestashop_cart);
         }
 
         // Here the payment result is validated and final: approved, declined, filtered or error
         if (!$this->lockCart($prestashop_cart))
         {
             $this->logError('Can not lock the cart', $prestashop_cart, $paynet_payment, $paynet_response);
-            return $this->displayResult($is_callback, false, 'Payment is not confirmed.');
+            return $is_callback ? $this->displayResult(true, false, null, true) : $this->displayMessage(true, true, $prestashop_cart);
         }
 
         $prestashop_order_id = $this->getOrderIdByCart($prestashop_cart);
@@ -290,13 +337,91 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             return $this->displayResult(true, true);
         }
 
-        // The page shows the state of the order: a repeated request changes nothing
-        $prestashop_order = new Order($prestashop_order_id);
+        // The gateway has given the final result of this payment in this request
+        return $this->displayOrderResult($prestashop_cart, $prestashop_order_id, !$paynet_response->isApproved());
+    }
 
-        if (    !Validate::isLoadedObject($prestashop_order)
-            ||  (int) $prestashop_order->getCurrentState() === (int) Configuration::get('PS_OS_ERROR'))
+    /**
+     * True if the order was created for a declined, filtered or failed payment: such an order
+     * keeps the gateway status in its private message (createOrderWithErrorPayment()).
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     *
+     * @return      boolean
+     */
+    protected function isDeclineOrder(Order $prestashop_order)
+    {
+        return (bool) Db::getInstance()->getValue('
+            SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'message`
+            WHERE `id_order` = ' . (int) $prestashop_order->id . " AND `private` = 1
+              AND (`message` IN ('declined', 'filtered', 'error') OR `message` LIKE 'error: %')
+        ", false);
+    }
+
+    /**
+     * The order that shows the result of this payment: the order created by this payment, or
+     * a paid order of the cart. An order created by another payment of the cart that failed
+     * says nothing about this one.
+     *
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     *
+     * @return      int         Order id, 0 if the result of this payment is not known yet.
+     */
+    protected function getResultOrderId(Cart $prestashop_cart, $paynet_payment_id)
+    {
+        $own = (int) Db::getInstance()->getValue('
+            SELECT `id_prestashop_order` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `id_paynet_payment` = ' . (int) $paynet_payment_id . '
+              AND `id_prestashop_cart` = ' . (int) $prestashop_cart->id, false);
+        if ($own > 0)
         {
-            return $this->displayError('Payment not passed');
+            return $own;
+        }
+
+        $order_id = $this->getOrderIdByCart($prestashop_cart);
+        if ($order_id)
+        {
+            $prestashop_order = new Order($order_id);
+            if (    Validate::isLoadedObject($prestashop_order) && $prestashop_order->hasBeenPaid()
+                &&  $prestashop_order->module === $this->module->name)
+            {
+                return $order_id;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+     * The page shows the state of the order: a repeated request changes nothing.
+     *
+     * @param       Cart        $prestashop_cart            Prestashop cart object.
+     * @param       int         $prestashop_order_id        Prestashop order id.
+     * @param       boolean     $gateway_declined           The gateway declined this payment in this request.
+     */
+    protected function displayOrderResult(Cart $prestashop_cart, $prestashop_order_id, $gateway_declined = false)
+    {
+        $prestashop_order = new Order((int) $prestashop_order_id);
+
+        // An order that can not be read says nothing about the payment
+        if (!Validate::isLoadedObject($prestashop_order))
+        {
+            return $this->displayMessage(false, true, $prestashop_cart);
+        }
+
+        if ((int) $prestashop_order->getCurrentState() === (int) Configuration::get('PS_OS_ERROR'))
+        {
+            // An approved payment for another amount or currency also makes an order in the error
+            // state: only a decline of the gateway lets the customer pay again, and only when no
+            // money was taken for the order
+            $declined = $gateway_declined || $this->isDeclineOrder($prestashop_order);
+            if (!$declined || (float) $prestashop_order->total_paid_real > 0)
+            {
+                return $this->displayMessage(false, true, $prestashop_cart);
+            }
+
+            return $this->displayError('The payment was declined. Please try again or choose another payment method.');
         }
 
         $this->successRedirect($prestashop_cart, $prestashop_order_id);
@@ -713,22 +838,78 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      *
      * @param       boolean     $is_callback        True for the gateway server callback.
      * @param       boolean     $processed          True if the payment result was processed.
-     * @param       string      $message            Error message for the customer.
+     * @param       string|null $message            Error message for the customer.
+     * @param       boolean     $retry              The notification could not be processed now: the gateway sends it again.
      */
-    protected function displayResult($is_callback, $processed, $message = 'Technical error occured')
+    protected function displayResult($is_callback, $processed, $message = null, $retry = false)
     {
         if (!$is_callback)
         {
-            return $this->displayError($message);
+            return $this->displayError($message !== null ? $message : 'The payment could not be started. Please try again later or choose another payment method.');
         }
 
         if (!$processed)
         {
-            header('HTTP/1.1 400 Bad Request');
+            header($retry ? 'HTTP/1.1 503 Service Unavailable' : 'HTTP/1.1 400 Bad Request');
+            if ($retry)
+            {
+                header('Retry-After: 60');
+            }
         }
 
         header('Content-Type: text/plain; charset=utf-8');
-        die($processed ? 'OK' : 'ERROR');
+        die($processed ? 'OK' : ($retry ? 'RETRY' : 'ERROR'));
+    }
+
+    /**
+     * A simple page of a payment without a known result. While the payment may still finish,
+     * the page opens itself again a few times; then it says that the result is not known yet.
+     * A new payment is not offered.
+     *
+     * @param       boolean     $wait       The payment may still finish: the page opens itself again.
+     * @param       boolean     $signed     The request has the signature of the gateway: the merchant is told.
+     * @param       Cart|null   $prestashop_cart    The cart of the payment.
+     */
+    protected function displayMessage($wait, $signed = true, $prestashop_cart = null)
+    {
+        $shown = max(0, (int) Tools::getValue('pne_wait', 0));
+        $key   = isset($_GET['r']) && is_string($_GET['r']) && preg_match('/^[0-9a-f]{32}$/', $_GET['r']) ? $_GET['r'] : '';
+
+        // The page of a return opens itself again while its kept fields last
+        if ($wait && ($key === '' || $shown >= self::MAX_WAIT_PAGES))
+        {
+            $wait = false;
+        }
+
+        if (!$wait && $signed)
+        {
+            $this->logError('The result of the payment is not known yet: check the payment in the PaynetEasy merchant interface',
+                            $prestashop_cart, null, null);
+        }
+
+        $title = $this->module->l('Payment is being processed');
+        $text  = $wait
+            ? $this->module->l('The payment is being processed. This page will refresh automatically; please do not pay for the order again.')
+            : $this->module->l('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.');
+        $refresh = $wait
+            ? $this->context->link->getModuleLink('payneteasy', 'finishsale', array('r' => $key, 'pne_wait' => $shown + 1), true)
+            : null;
+
+        $html = function ($value)
+        {
+            return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+        };
+
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+
+        die('<!DOCTYPE html><html><head><meta charset="utf-8">'
+            . ($refresh !== null ? '<meta http-equiv="refresh" content="' . self::WAIT_SECONDS . ';url=' . $html($refresh) . '">' : '')
+            . '<title>' . $html($title) . '</title></head><body>'
+            . '<h1>' . $html($title) . '</h1><p>' . $html($text) . '</p>'
+            . '<p><a href="' . $html($this->context->link->getPageLink('index', true)) . '">' . $html(Configuration::get('PS_SHOP_NAME')) . '</a></p>'
+            . '</body></html>');
     }
 
     /**
@@ -736,7 +917,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      *
      * @param       string      $message        Error message.
      */
-    protected function displayError($message = 'Technical error occured')
+    protected function displayError($message = 'The payment could not be started. Please try again later or choose another payment method.')
     {
         $this->context->smarty->assign('error_message', $this->module->l($message));
 
@@ -761,7 +942,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         if (version_compare(_PS_VERSION_, '1.7', '>=') && method_exists($this, 'redirectWithNotifications'))
         {
             $message = $this->context->smarty->getTemplateVars('error_message');
-            $this->errors[] = is_string($message) && $message !== '' ? $message : $this->module->l('Technical error occured');
+            $this->errors[] = is_string($message) && $message !== '' ? $message : $this->module->l('The payment could not be started. Please try again later or choose another payment method.');
             $this->redirectWithNotifications($this->context->link->getPageLink('order', true));
             return;
         }

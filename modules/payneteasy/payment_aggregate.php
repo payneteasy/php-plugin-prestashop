@@ -105,12 +105,81 @@ class PaymentAggregate
         }
         else
         {
+            // The customer may come back while the payment is still processing (3-D Secure,
+            // bank processing): such a return changes nothing, the customer waits
+            $payment_processor->setCustomerReturnProcessingAllowed(true);
             $paynet_transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
             $callback_response = $payment_processor->processCustomerReturn($callback, $paynet_transaction);
         }
 
         // An approved result is confirmed by the library with a status request
         return $callback_response;
+    }
+
+    /**
+     * True, if the request carries the gateway signature for this cart: the status, the payment
+     * id and the cart id are signed with the key of the shop. A request without it is not
+     * from the gateway.
+     *
+     * @param       Cart                    $prestashop_cart        Prestashop cart.
+     * @param       CallbackResponse        $callback               Request fields.
+     *
+     * @return      boolean
+     */
+    public function isSignedRequest(Cart $prestashop_cart, CallbackResponse $callback)
+    {
+        try
+        {
+            $key     = (string) Configuration::get('PAYNETEASY_SIGNING_KEY');
+            $control = (string) $callback->getControlCode();
+
+            return  $key !== ''
+                &&  (int) $prestashop_cart->id > 0
+                &&  (string) $callback->getPaymentClientId() === (string) (int) $prestashop_cart->id
+                &&  $control !== ''
+                &&  hash_equals(sha1($callback->getStatus() . $callback->getPaymentPaynetId() .
+                                     $callback->getPaymentClientId() . $key), $control);
+        }
+        catch (\Exception $e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * True, if the signed request could not be processed now and the result may still come:
+     * the status request failed or the gateway does not confirm the approval yet. Data that
+     * do not match the payment are final.
+     *
+     * @param       \Exception      $exception
+     *
+     * @return      boolean
+     */
+    public function isTemporaryFailure(\Exception $exception)
+    {
+        // A failure of the database (PHP 8.1+ throws it): the result may still be recorded
+        if ($exception instanceof \mysqli_sql_exception || $exception instanceof \PDOException)
+        {
+            return true;
+        }
+
+        if (!$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)
+        {
+            // Not a check of the data: a failure of the shop or of the request
+            return !$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException
+                && !$exception instanceof RuntimeException;
+        }
+
+        // The status request did not go through
+        if ($exception->getPrevious() !== null)
+        {
+            return true;
+        }
+
+        // The gateway does not report the payment as approved yet. An error answer to the status
+        // request lists all fields, the status among them: it is temporary too. A lost approval
+        // costs more than a few repeated notifications.
+        return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $exception->getMessage());
     }
 
     /**

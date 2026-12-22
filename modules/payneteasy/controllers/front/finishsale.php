@@ -62,7 +62,17 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             // row for a few minutes: the address of the GET carries only a random key, so they
             // do not go to the access logs of the web server. Only a request with the token
             // of a payment started by the shop is kept: an anonymous request writes nothing.
-            $key    = $this->keepReturnFields($query);
+            try
+            {
+                $key = $this->keepReturnFields($query);
+            }
+            catch (\Throwable $ex)
+            {
+                // The customer still gets the page: without the fields it says that the result is not known
+                $this->logError('The fields of the customer return were not kept: ' . $this->describeException($ex), null, null, null);
+                $key = '';
+            }
+
             $target = $key !== '' ? array('r' => $key) : array();
 
             header('Location: ' . $this->context->link->getModuleLink('payneteasy', 'finishsale', $target, true), true, 303);
@@ -74,7 +84,16 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $key = isset($_GET['r']) && is_string($_GET['r']) ? $_GET['r'] : '';
         if (preg_match('/^[0-9a-f]{32}$/', $key))
         {
-            $data = $this->takeReturnFields($key);
+            try
+            {
+                $data = $this->takeReturnFields($key);
+            }
+            catch (\Throwable $ex)
+            {
+                $this->logError('The fields of the customer return were not read: ' . $this->describeException($ex), null, null, null);
+                $data = null;
+            }
+
             if (is_array($data))
             {
                 $_GET = array_merge($_GET, $data);
@@ -211,6 +230,34 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      */
     public function display()
     {
+        try
+        {
+            return $this->processResult();
+        }
+        catch (\Throwable $ex)
+        {
+            // A failure of the shop or of another module: the gateway sends the notification
+            // again, the customer gets the fixed text and does not pay again
+            $this->logError('The payment result was not processed: ' . $this->describeException($ex), null,
+                            array('id_paynet_payment' => $this->current_payment_id), null);
+
+            return $this->isServerCallback() ? $this->displayResult(true, false, null, true)
+                                             : $this->displayMessage(false, true, null);
+        }
+    }
+
+    /**
+     * Gateway payment id of the request being processed (for the log).
+     *
+     * @var int
+     */
+    protected $current_payment_id = 0;
+
+    /**
+     * Processes the payment result (see display()).
+     */
+    protected function processResult()
+    {
         $payment_aggregate = new PaymentAggregate($this->module);
         $is_callback = $this->isServerCallback();
         $id_cart = Tools::getValue('id_cart');
@@ -226,13 +273,15 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         {
             $paynet_payment = $this->validatePaymentData($prestashop_cart, $paynet_response);
         }
-        catch (Exception $ex)
+        catch (\Throwable $ex)
         {
             $this->logError('Payment data not valid: ' . get_class($ex), null, null, $paynet_response);
             if ($is_callback)
             {
-                // The payment table could not be read now: a signed notification comes again
-                $db_failure = $ex instanceof PrestaShopDatabaseException || $ex instanceof PDOException;
+                // The payment table could not be read now (or the shop failed): a signed
+                // notification comes again
+                $db_failure = $ex instanceof PrestaShopDatabaseException || $ex instanceof PDOException
+                           || $ex instanceof mysqli_sql_exception || !$ex instanceof Exception;
                 return $this->displayResult(true, false, null, $is_signed && $db_failure);
             }
             // Not a payment started by the shop for this cart: only the customer of the cart gets
@@ -246,14 +295,16 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         }
 
         $error_message = null;
+        $this->current_payment_id = (int) $paynet_payment['id_paynet_payment'];
 
         try
         {
             // The server callback is sent for other operations too (reversal, chargeback): only
-            // the sale is processed here, the others are answered OK so they are not repeated
+            // the sale is processed here, the others never change the order and are answered OK
+            // so they are not repeated; an approved one is noted for the merchant
             if ($is_callback && $paynet_response->getType() !== 'sale')
             {
-                return $this->displayResult(true, true);
+                return $this->noteOtherOperation($prestashop_cart, $paynet_response, $is_signed);
             }
 
             $payment_aggregate->finishSale(
@@ -265,10 +316,18 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 $paynet_payment['currency']
             );
         }
-        catch (Exception $ex)
+        catch (\Throwable $ex)
         {
             // The library throws the gateway error of a validated callback with the status "error".
             // Anything else (not validated data, not final status) leaves the cart as it is.
+            // The gateway confirmed an approval for another amount, currency or transaction type:
+            // the result is final, the order is not changed and the merchant is told
+            if ($is_signed && $payment_aggregate->isConfirmationMismatch($ex))
+            {
+                return $this->processConfirmationMismatch($prestashop_cart, $paynet_payment, $paynet_response, $is_callback,
+                                                          $payment_aggregate->getConfirmationMismatchFields($ex));
+            }
+
             if (    !($ex instanceof PaynetException)
                 ||  $ex instanceof ValidationException
                 ||  $paynet_response->getStatus() !== 'error')
@@ -310,35 +369,374 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             return $is_callback ? $this->displayResult(true, false, null, true) : $this->displayMessage(true, true, $prestashop_cart);
         }
 
-        $prestashop_order_id = $this->getOrderIdByCart($prestashop_cart);
+        $prestashop_order_id = 0;
+        $left_open           = false;
 
-        if ($prestashop_order_id)
+        // The order is created or updated under the lock; the lock is released whatever happens
+        try
         {
-            if ($paynet_response->isApproved())
+            $prestashop_order_id = $this->getOrderIdByCart($prestashop_cart);
+
+            if ($prestashop_order_id)
             {
-                $this->recordPaymentForExistingOrder($prestashop_order_id, $prestashop_cart, $paynet_response);
+                // A decline of another attempt does not change the order of the cart
+                $recorded = !$paynet_response->isApproved()
+                         || $this->recordPaymentForExistingOrder($prestashop_order_id, $prestashop_cart, $paynet_response);
+            }
+            elseif ($paynet_response->isApproved())
+            {
+                $recorded = $this->createOrderWithSuccessPayment($prestashop_cart, $paynet_response);
+                $prestashop_order_id = (int) $this->module->currentOrder;
+            }
+            else
+            {
+                // The order fails only when every attempt of the cart is a confirmed decline:
+                // while another attempt is open (or can not be checked) no order is created
+                $others_declined = $this->otherAttemptsDeclined($payment_aggregate, $prestashop_cart, (int) $paynet_payment['id_paynet_payment']);
+
+                if ($others_declined === null)
+                {
+                    $recorded = false;
+                }
+                elseif (!$others_declined)
+                {
+                    $this->logError('Payment is declined, another payment of the cart is not finished: no order is created',
+                                    $prestashop_cart, $paynet_payment, $paynet_response);
+                    $recorded    = true;
+                    $left_open   = true;
+                }
+                else
+                {
+                    $recorded = $this->createOrderWithErrorPayment($prestashop_cart, $paynet_response, $error_message);
+                    $prestashop_order_id = (int) $this->module->currentOrder;
+                }
             }
         }
-        elseif ($paynet_response->isApproved())
+        catch (\Throwable $ex)
         {
-            $this->createOrderWithSuccessPayment($prestashop_cart, $paynet_response);
-            $prestashop_order_id = (int) $this->module->currentOrder;
+            $this->logError('The order was not created or updated: ' . $this->describeException($ex),
+                            $prestashop_cart, $paynet_payment, $paynet_response);
+            $recorded = false;
         }
-        else
+        finally
         {
-            $this->createOrderWithErrorPayment($prestashop_cart, $paynet_response, $error_message);
-            $prestashop_order_id = (int) $this->module->currentOrder;
+            $this->unlockCart($prestashop_cart);
         }
 
-        $this->unlockCart($prestashop_cart);
+        // The final result was not recorded: the gateway sends the notification (validated by
+        // its signature above) again, the customer does not pay again
+        if (!$recorded)
+        {
+            return $is_callback ? $this->displayResult(true, false, null, true)
+                                : $this->displayMessage(false, true, $prestashop_cart);
+        }
 
         if ($is_callback)
         {
             return $this->displayResult(true, true);
         }
 
+        // This attempt is declined and the cart has no order: the customer may pay again
+        // (a new form is started only when no earlier attempt may be paid, see startsale)
+        if ($left_open)
+        {
+            return $this->displayError('The payment was declined. Please try again or choose another payment method.');
+        }
+
         // The gateway has given the final result of this payment in this request
-        return $this->displayOrderResult($prestashop_cart, $prestashop_order_id, !$paynet_response->isApproved());
+        return $this->displayOrderResult($prestashop_cart, $prestashop_order_id, !$paynet_response->isApproved(),
+                                         $paynet_response->isApproved());
+    }
+
+    /**
+     * Exception class and code for the log: exception messages can contain customer data.
+     *
+     * @param       \Throwable      $ex
+     *
+     * @return      string
+     */
+    protected function describeException(\Throwable $ex)
+    {
+        return get_class($ex) . ' (code ' . preg_replace('/[^0-9A-Za-z]+/', '', (string) $ex->getCode()) . ')';
+    }
+
+    /**
+     * Notes an approved operation other than the sale (reversal, chargeback, cancel, void) of an
+     * attempt of a cart that has an order: the order is not changed, the merchant gets one
+     * private message per payment, operation and status. Answers the gateway.
+     *
+     * @param       Cart                    $prestashop_cart        Prestashop cart object.
+     * @param       CallbackResponse        $paynet_response        PaynetEasy notification.
+     * @param       boolean                 $is_signed              The notification has the gateway signature.
+     */
+    protected function noteOtherOperation(Cart $prestashop_cart, CallbackResponse $paynet_response, $is_signed)
+    {
+        // An unsigned or not approved notification changes nothing and is not repeated
+        if (!$is_signed || !$paynet_response->isApproved())
+        {
+            return $this->displayResult(true, true);
+        }
+
+        $prestashop_order_id = $this->getOrderIdByCart($prestashop_cart);
+        if (!$prestashop_order_id)
+        {
+            return $this->displayResult(true, true);
+        }
+
+        $prestashop_order = new Order($prestashop_order_id);
+        if (!Validate::isLoadedObject($prestashop_order))
+        {
+            $this->logError("Order {$prestashop_order_id} of the cart could not be read", $prestashop_cart,
+                            array('id_paynet_payment' => $this->current_payment_id), $paynet_response);
+            return $this->displayResult(true, false, null, true);
+        }
+
+        $type   = substr(preg_replace('/[^a-z_-]+/', '', strtolower((string) $paynet_response->getType())), 0, 32);
+        $prefix = 'PaynetEasy: approved ' . ($type !== '' ? $type : 'operation') . ' of payment ' . (int) $this->current_payment_id . '.';
+        $text   = $prefix . ' The order is not changed: check the payment in the PaynetEasy back office and update the order.';
+
+        $noted = $this->addMerchantNote($prestashop_order, $prestashop_cart, $this->current_payment_id, $prefix, $text,
+                                        "Approved {$type} for order {$prestashop_order->id}");
+
+        return $noted ? $this->displayResult(true, true) : $this->displayResult(true, false, null, true);
+    }
+
+    /**
+     * The gateway confirmed the approval of the attempt for another amount, currency or
+     * transaction type: the order is not changed, the merchant is told on the order of the
+     * cart (when there is one). The notification is processed; the customer does not pay again.
+     *
+     * @param       Cart                    $prestashop_cart        Prestashop cart object.
+     * @param       array                   $paynet_payment         Payment started by the shop.
+     * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
+     * @param       boolean                 $is_callback            True for the gateway server callback.
+     * @param       array                   $fields                 Fields that differ (amount, currency, transaction-type).
+     */
+    protected function processConfirmationMismatch(Cart $prestashop_cart, array $paynet_payment, CallbackResponse $paynet_response, $is_callback, array $fields)
+    {
+        $this->logError('Approved payment differs from the attempt (' . implode(', ', $fields) . '): the merchant checks it',
+                        $prestashop_cart, $paynet_payment, $paynet_response);
+
+        // Only another amount or currency is a money mismatch. Another transaction type alone
+        // is the status of a later operation (a refund of the paid order): the notification
+        // of that operation writes its own note.
+        $money_mismatch    = in_array('amount', $fields, true) || in_array('currency', $fields, true);
+        $paynet_payment_id = (int) $paynet_payment['id_paynet_payment'];
+        $recorded_order_id = 0;
+
+        if (!$this->lockCart($prestashop_cart))
+        {
+            $this->logError('Can not lock the cart', $prestashop_cart, $paynet_payment, $paynet_response);
+            return $is_callback ? $this->displayResult(true, false, null, true) : $this->displayMessage(false, true, $prestashop_cart);
+        }
+
+        try
+        {
+            $noted               = true;
+            $prestashop_order_id = $this->getOrderIdByCart($prestashop_cart);
+
+            if ($prestashop_order_id)
+            {
+                $prestashop_order = new Order($prestashop_order_id);
+                $noted = Validate::isLoadedObject($prestashop_order);
+
+                // The order records this payment: it was paid by it (and may be refunded since),
+                // a repeated result is not a mismatch
+                if ($noted && $this->hasOrderPayment($prestashop_order, $paynet_payment_id))
+                {
+                    $recorded_order_id = (int) $prestashop_order->id;
+                }
+                elseif ($noted && $money_mismatch)
+                {
+                    $noted = $this->reportAmountMismatch($prestashop_order, $prestashop_cart, $paynet_payment_id);
+                }
+            }
+        }
+        catch (\Throwable $ex)
+        {
+            $this->logError('The merchant was not told: ' . $this->describeException($ex), $prestashop_cart, $paynet_payment, $paynet_response);
+            $noted = false;
+        }
+        finally
+        {
+            $this->unlockCart($prestashop_cart);
+        }
+
+        if ($is_callback)
+        {
+            return $noted ? $this->displayResult(true, true) : $this->displayResult(true, false, null, true);
+        }
+
+        // A reload of the return page of a paid order shows the order
+        return $recorded_order_id ? $this->displayOrderResult($prestashop_cart, $recorded_order_id)
+                                  : $this->displayMessage(false, true, $prestashop_cart);
+    }
+
+    /**
+     * True if the order has a positive payment with the transaction id of this attempt.
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     *
+     * @return      boolean
+     */
+    protected function hasOrderPayment(Order $prestashop_order, $paynet_payment_id)
+    {
+        foreach ($prestashop_order->getOrderPaymentCollection() as $order_payment)
+        {
+            if ((float) $order_payment->amount > 0 && (string) $order_payment->transaction_id === (string) (int) $paynet_payment_id)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * True if every other attempt of the cart is a confirmed decline of the sale (the gateway
+     * is asked for their status).
+     *
+     * @param       PaymentAggregate    $payment_aggregate      Payment aggregate.
+     * @param       Cart                $prestashop_cart        Prestashop cart object.
+     * @param       int                 $paynet_payment_id      PaynetEasy payment id of this attempt.
+     *
+     * @return      boolean|null        Null if the attempts could not be read.
+     */
+    protected function otherAttemptsDeclined(PaymentAggregate $payment_aggregate, Cart $prestashop_cart, $paynet_payment_id)
+    {
+        $rows = Db::getInstance()->executeS('
+            SELECT `id_paynet_payment`, `amount`, `currency` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `id_prestashop_cart` = ' . (int) $prestashop_cart->id . '
+              AND `id_paynet_payment` <> ' . (int) $paynet_payment_id, true, false);
+
+        if (!is_array($rows))
+        {
+            $this->logError('The payments of the cart could not be read', $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return null;
+        }
+
+        foreach ($rows as $row)
+        {
+            $status = $payment_aggregate->getAttemptStatus(
+                $prestashop_cart,
+                (string) $row['id_paynet_payment'],
+                $row['amount'],
+                (string) $row['currency']
+            );
+
+            if ($status !== PaymentAggregate::ATTEMPT_DECLINED)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * True if the order is not paid: it is in the payment error or the out of stock unpaid
+     * state, or it has no payment (other than the given one) and was never in a paid state.
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id whose recorded payment is not counted, 0 for none.
+     *
+     * @return      boolean
+     */
+    protected function isUnpaidOrder(Order $prestashop_order, $paynet_payment_id = 0)
+    {
+        $unpaid_states = array();
+        foreach (array('PS_OS_ERROR', 'PS_OS_OUTOFSTOCK_UNPAID') as $key)
+        {
+            $state = (int) Configuration::get($key);
+            if ($state > 0)
+            {
+                $unpaid_states[] = $state;
+            }
+        }
+
+        if (in_array($this->readOrderState($prestashop_order->id), $unpaid_states, true))
+        {
+            return true;
+        }
+
+        foreach ($prestashop_order->getOrderPaymentCollection() as $order_payment)
+        {
+            if (    (float) $order_payment->amount > 0
+                &&  ((int) $paynet_payment_id <= 0 || (string) $order_payment->transaction_id !== (string) (int) $paynet_payment_id))
+            {
+                return false;
+            }
+        }
+
+        // As Order::hasBeenPaid(), read without the history cache of the request (the order
+        // may have been created or changed in this request)
+        $paid_states = (int) Db::getInstance()->getValue('
+            SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'order_history` oh
+            INNER JOIN `' . _DB_PREFIX_ . 'order_state` os ON os.`id_order_state` = oh.`id_order_state`
+            WHERE oh.`id_order` = ' . (int) $prestashop_order->id . ' AND os.`paid` = 1', false);
+
+        return $paid_states === 0;
+    }
+
+    /**
+     * The paid state for an order in the given state: an out of stock order stays out of stock.
+     *
+     * @param       int         $current_state      Current order state.
+     *
+     * @return      int
+     */
+    protected function getPaidState($current_state)
+    {
+        $oos_unpaid = (int) Configuration::get('PS_OS_OUTOFSTOCK_UNPAID');
+        $oos_paid   = (int) Configuration::get('PS_OS_OUTOFSTOCK_PAID');
+
+        if ($oos_unpaid > 0 && $oos_paid > 0 && (int) $current_state === $oos_unpaid)
+        {
+            return $oos_paid;
+        }
+
+        return (int) Configuration::get('PS_OS_PAYMENT');
+    }
+
+    /**
+     * Current state of the order, read from the database without cache.
+     *
+     * @param       int         $prestashop_order_id    Prestashop order id.
+     *
+     * @return      int
+     */
+    protected function readOrderState($prestashop_order_id)
+    {
+        return (int) Db::getInstance()->getValue('
+            SELECT `current_state` FROM `' . _DB_PREFIX_ . 'orders`
+            WHERE `id_order` = ' . (int) $prestashop_order_id, false);
+    }
+
+    /**
+     * Links the payment attempt with the order: the page of the payment shows this order.
+     *
+     * @param       int         $prestashop_order_id    Prestashop order id.
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     *
+     * @return      boolean
+     */
+    protected function linkAttempt($prestashop_order_id, Cart $prestashop_cart, $paynet_payment_id)
+    {
+        $linked = (bool) Db::getInstance()->update(
+            'paynet_payments',
+            array('id_prestashop_order' => (int) $prestashop_order_id),
+            '`id_paynet_payment` = ' . (int) $paynet_payment_id . ' AND `id_prestashop_cart` = ' . (int) $prestashop_cart->id
+        );
+
+        if (!$linked)
+        {
+            $this->logError("The payment was not linked with order {$prestashop_order_id}", $prestashop_cart,
+                            array('id_paynet_payment' => $paynet_payment_id));
+        }
+
+        return $linked;
     }
 
     /**
@@ -399,8 +797,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       Cart        $prestashop_cart            Prestashop cart object.
      * @param       int         $prestashop_order_id        Prestashop order id.
      * @param       boolean     $gateway_declined           The gateway declined this payment in this request.
+     * @param       boolean     $gateway_approved           The gateway confirmed the approval of this payment in this request.
      */
-    protected function displayOrderResult(Cart $prestashop_cart, $prestashop_order_id, $gateway_declined = false)
+    protected function displayOrderResult(Cart $prestashop_cart, $prestashop_order_id, $gateway_declined = false, $gateway_approved = false)
     {
         $prestashop_order = new Order((int) $prestashop_order_id);
 
@@ -410,12 +809,13 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             return $this->displayMessage(false, true, $prestashop_cart);
         }
 
-        if ((int) $prestashop_order->getCurrentState() === (int) Configuration::get('PS_OS_ERROR'))
+        if ($this->isUnpaidOrder($prestashop_order))
         {
-            // An approved payment for another amount or currency also makes an order in the error
-            // state: only a decline of the gateway lets the customer pay again, and only when no
-            // money was taken for the order
-            $declined = $gateway_declined || $this->isDeclineOrder($prestashop_order);
+            // An approved payment for another amount or currency also leaves the order unpaid
+            // (payment error, out of stock unpaid): only a decline of the gateway lets the customer pay again, and only when no
+            // money was taken for the order. An approval of this payment that did not pay the
+            // order (the order of an earlier declined attempt) is checked by the merchant.
+            $declined = !$gateway_approved && ($gateway_declined || $this->isDeclineOrder($prestashop_order));
             if (!$declined || (float) $prestashop_order->total_paid_real > 0)
             {
                 return $this->displayMessage(false, true, $prestashop_cart);
@@ -507,10 +907,18 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      */
     protected function unlockCart(Cart $prestashop_cart)
     {
-        Db::getInstance()->getValue(
-            "SELECT RELEASE_LOCK('" . $this->getCartLockName($prestashop_cart) . "')",
-            false
-        );
+        try
+        {
+            Db::getInstance()->getValue(
+                "SELECT RELEASE_LOCK('" . $this->getCartLockName($prestashop_cart) . "')",
+                false
+            );
+        }
+        catch (\Throwable $ex)
+        {
+            // The lock ends with the database connection at the end of the request
+            $this->logError('The lock of the cart was not released: ' . $this->describeException($ex), $prestashop_cart, null, null);
+        }
     }
 
     /**
@@ -548,6 +956,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       int                     $prestashop_order_id    Prestashop order id.
      * @param       Cart                    $prestashop_cart        Prestashop cart object.
      * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
+     *
+     * @return      boolean     True if the payment is recorded or the merchant is told, false if
+     *                          recording failed and the result must come again.
      */
     protected function recordPaymentForExistingOrder($prestashop_order_id, Cart $prestashop_cart, CallbackResponse $paynet_response)
     {
@@ -556,19 +967,20 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
 
         if (!Validate::isLoadedObject($prestashop_order))
         {
-            return;
+            $this->logError("Order {$prestashop_order_id} of the cart could not be read", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return false;
         }
 
         // The cart was ordered with another payment method: this approved payment is not
         // part of that order, the merchant is told to check and refund it
         if ($prestashop_order->module !== $this->module->name)
         {
-            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
-            return;
+            return $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
         }
 
-        // This payment is already recorded for the order; another recorded payment means
+        // This payment may already be recorded for the order; another recorded payment means
         // that this one is an extra payment
+        $own_payment       = null;
         $has_other_payment = false;
         foreach ($prestashop_order->getOrderPaymentCollection() as $order_payment)
         {
@@ -579,49 +991,87 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
 
             if ((string) $order_payment->transaction_id === (string) $paynet_payment_id)
             {
-                return;
+                $own_payment = $order_payment;
+                continue;
             }
 
             $has_other_payment = true;
         }
 
-        if ($has_other_payment)
+        // An earlier request recorded this payment and may have stopped before the end:
+        // the missing steps are completed, a second payment is not added
+        if ($own_payment !== null)
         {
-            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
-            return;
+            return $this->completeOrderPayment($prestashop_order, $prestashop_cart, $paynet_payment_id, (float) $own_payment->amount);
         }
 
-        // Another approved payment of the cart came after the order was created with its
-        // payment: it is not added to the order, the merchant is told to check and refund it
-        if ((int) $prestashop_order->getCurrentState() !== (int) Configuration::get('PS_OS_ERROR'))
+        // Another approved payment of the cart came after the order was paid (by another
+        // payment or method): it is not added to the order, the merchant is told to check and refund it
+        if ($has_other_payment || !$this->isUnpaidOrder($prestashop_order, $paynet_payment_id))
         {
-            $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
-            return;
+            return $this->reportExtraPayment($prestashop_order, $prestashop_cart, $paynet_payment_id);
         }
 
-        $paid_amount = $this->getPaidAmount($prestashop_cart, $paynet_response);
+        // Only an approval for the whole order amount in the order currency pays the order;
+        // the order is not changed by another amount, the merchant is told
+        $order_currency = Currency::getCurrencyInstance((int) $prestashop_order->id_currency);
+        $paid_amount    = $this->getPaidAmount($prestashop_cart, $paynet_response, Validate::isLoadedObject($order_currency) ? $order_currency->iso_code : '');
 
-        if ($paid_amount <= 0 || !$prestashop_order->addOrderPayment($paid_amount, null, (string) $paynet_payment_id))
+        if ($paid_amount <= 0 || abs($paid_amount - (float) $prestashop_order->total_paid) >= 0.005)
+        {
+            return $this->reportAmountMismatch($prestashop_order, $prestashop_cart, $paynet_payment_id);
+        }
+
+        if (!$prestashop_order->addOrderPayment($paid_amount, null, (string) $paynet_payment_id))
         {
             $this->logError("Approved payment was not recorded for order {$prestashop_order->id}", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
-            return;
+            return false;
         }
 
-        Db::getInstance()->update(
-            'paynet_payments',
-            array('id_prestashop_order' => (int) $prestashop_order->id),
-            "`id_paynet_payment` = {$paynet_payment_id} AND `id_prestashop_cart` = " . (int) $prestashop_cart->id
-        );
+        return $this->completeOrderPayment($prestashop_order, $prestashop_cart, $paynet_payment_id, $paid_amount);
+    }
 
-        // The order becomes paid only if the whole order amount was paid
-        if (abs($paid_amount - (float) $prestashop_order->total_paid) < 0.005)
+    /**
+     * The steps after the payment was added to the order: the link of the payment with the
+     * order and the paid state. Each step is checked, so a repeated request completes them.
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     * @param       float       $paid_amount            Amount of the recorded payment.
+     *
+     * @return      boolean     False if a step failed.
+     */
+    protected function completeOrderPayment(Order $prestashop_order, Cart $prestashop_cart, $paynet_payment_id, $paid_amount)
+    {
+        if (!$this->linkAttempt($prestashop_order->id, $prestashop_cart, $paynet_payment_id))
         {
-            $prestashop_order->setCurrentState((int) Configuration::get('PS_OS_PAYMENT'));
+            return false;
         }
-        else
+
+        // An order that is paid already (or was finished by the merchant) is not changed
+        if (!$this->isUnpaidOrder($prestashop_order, $paynet_payment_id))
         {
-            $this->logError("Approved payment amount differs from the total of order {$prestashop_order->id}", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return true;
         }
+
+        // The order becomes paid only if the whole order amount was paid (an earlier version
+        // recorded a payment for another amount too): otherwise the merchant is told
+        if (abs((float) $paid_amount - (float) $prestashop_order->total_paid) >= 0.005)
+        {
+            return $this->reportAmountMismatch($prestashop_order, $prestashop_cart, $paynet_payment_id);
+        }
+
+        $paid_state = $this->getPaidState($this->readOrderState($prestashop_order->id));
+        $prestashop_order->setCurrentState($paid_state);
+
+        if ($this->readOrderState($prestashop_order->id) !== $paid_state)
+        {
+            $this->logError("Order {$prestashop_order->id} was not set to the paid state", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -631,35 +1081,99 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       Order       $prestashop_order       Prestashop order object.
      * @param       Cart        $prestashop_cart        Prestashop cart object.
      * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     *
+     * @return      boolean     False if the message was not saved.
      */
     protected function reportExtraPayment(Order $prestashop_order, Cart $prestashop_cart, $paynet_payment_id)
     {
-        $text = 'PaynetEasy: one more approved payment ' . (int) $paynet_payment_id
-              . ' for this order. It is not added to the order: check it in the PaynetEasy back office and refund it.';
+        $prefix = 'PaynetEasy: one more approved payment ' . (int) $paynet_payment_id . ' for this order.';
+        $text   = $prefix . ' It is not added to the order: check it in the PaynetEasy back office and refund it.';
 
+        return $this->addMerchantNote($prestashop_order, $prestashop_cart, $paynet_payment_id, $prefix, $text,
+                                      "Extra approved payment for order {$prestashop_order->id}");
+    }
+
+    /**
+     * Tells the merchant about an approved payment that did not pay the order because its
+     * amount or currency differs from the order total: the order stays unpaid. An error in
+     * the log and a private message on the order (once per payment).
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     *
+     * @return      boolean     False if the message was not saved.
+     */
+    protected function reportAmountMismatch(Order $prestashop_order, Cart $prestashop_cart, $paynet_payment_id)
+    {
+        $row = Db::getInstance()->getRow('
+            SELECT `amount`, `currency` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `id_paynet_payment` = ' . (int) $paynet_payment_id . '
+              AND `id_prestashop_cart` = ' . (int) $prestashop_cart->id, false);
+
+        $paid = is_array($row) && $row['amount'] !== null
+              ? number_format((float) $row['amount'], 2, '.', '') . ' ' . preg_replace('/[^A-Za-z]+/', '', (string) $row['currency'])
+              : 'the cart total at the payment start';
+
+        $order_currency = Currency::getCurrencyInstance((int) $prestashop_order->id_currency);
+        $total = number_format((float) $prestashop_order->total_paid, 2, '.', '')
+               . (Validate::isLoadedObject($order_currency) ? ' ' . preg_replace('/[^A-Za-z]+/', '', (string) $order_currency->iso_code) : '');
+
+        $prefix = 'PaynetEasy: approved payment ' . (int) $paynet_payment_id . ' of ';
+        $text   = $prefix . $paid . ' did not pay this order (order total ' . $total . ').'
+                . ' Check the payment in the PaynetEasy back office and refund it or the difference.';
+
+        return $this->addMerchantNote($prestashop_order, $prestashop_cart, $paynet_payment_id, $prefix, $text,
+                                      "Approved payment amount differs from the total of order {$prestashop_order->id}");
+    }
+
+    /**
+     * Adds a private message to the order once: a message that starts with the same prefix
+     * (the same payment and case) is not repeated.
+     *
+     * @param       Order       $prestashop_order       Prestashop order object.
+     * @param       Cart        $prestashop_cart        Prestashop cart object.
+     * @param       int         $paynet_payment_id      PaynetEasy payment id.
+     * @param       string      $prefix                 Start of the message that names the payment and the case.
+     * @param       string      $text                   Message.
+     * @param       string      $reason                 Reason for the log.
+     *
+     * @return      boolean     False if the message was not saved.
+     */
+    protected function addMerchantNote(Order $prestashop_order, Cart $prestashop_cart, $paynet_payment_id, $prefix, $text, $reason)
+    {
         $known = (int) Db::getInstance()->getValue('
             SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'message`
-            WHERE `id_order` = ' . (int) $prestashop_order->id . " AND `message` = '" . pSQL($text) . "'
+            WHERE `id_order` = ' . (int) $prestashop_order->id . " AND `message` LIKE '" . pSQL(addcslashes($prefix, '%_\\')) . "%'
         ", false);
         if ($known)
         {
-            return;
+            return true;
         }
 
-        $this->logError("Extra approved payment for order {$prestashop_order->id}", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+        $this->logError($reason, $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
 
         $message = new Message();
         $message->id_order = (int) $prestashop_order->id;
         $message->id_cart  = (int) $prestashop_cart->id;
         $message->message  = $text;
         $message->private  = 1;
-        $message->add();
+
+        if (!$message->add())
+        {
+            $this->logError("The message for order {$prestashop_order->id} was not saved", $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return false;
+        }
+
+        return true;
     }
 
     /**
      * Creates order for cart if payment processed with error.
      *
      * @param       Cart        $prestashop_cart        Prestashop cart object.
+     *
+     * @return      boolean     False if the order was not created.
      */
     protected function createOrderWithErrorPayment(Cart $prestashop_cart, CallbackResponse $paynet_response, $error_message = null)
     {
@@ -672,7 +1186,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
 
         // A declined or failed payment never creates a paid order: the order is created
         // in the failure state with no paid amount
-        $this->createOrder(
+        return $this->createOrder(
             $prestashop_cart,
             $paynet_response,
             Configuration::get('PS_OS_ERROR'),
@@ -686,38 +1200,68 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      *
      * @param       Cart                    $prestashop_cart        Prestashop cart object.
      * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
+     *
+     * @return      boolean     False if the order was not created or the merchant was not told.
      */
     protected function createOrderWithSuccessPayment(Cart $prestashop_cart, CallbackResponse $paynet_response)
     {
         // The order is created with the amount sent to the gateway: if the cart was
         // changed after the payment was started, PrestaShop marks the order as a payment error.
-        $this->createOrder(
+        if (!$this->createOrder(
             $prestashop_cart,
             $paynet_response,
             Configuration::get('PS_OS_PAYMENT'),
             $this->getPaidAmount($prestashop_cart, $paynet_response)
-        );
+        ))
+        {
+            return false;
+        }
+
+        // Money was taken but the order is not paid for it: the merchant is told on the order.
+        // Another paid state (out of stock paid, a state set by another module) is not a mismatch.
+        $prestashop_order  = new Order((int) $this->module->currentOrder);
+        $paynet_payment_id = (int) $paynet_response->getPaymentPaynetId();
+        $order_currency    = Currency::getCurrencyInstance((int) $prestashop_order->id_currency);
+        $paid_amount       = $this->getPaidAmount($prestashop_cart, $paynet_response, Validate::isLoadedObject($order_currency) ? $order_currency->iso_code : '');
+
+        if ($paid_amount <= 0 || abs($paid_amount - (float) $prestashop_order->total_paid) >= 0.005)
+        {
+            return $this->reportAmountMismatch($prestashop_order, $prestashop_cart, $paynet_payment_id);
+        }
+
+        // The approval covers the order, but the order was created unpaid (out of stock unpaid):
+        // the payment and the paid state are recorded as for a late approval
+        if ($this->isUnpaidOrder($prestashop_order, $paynet_payment_id))
+        {
+            return $this->recordPaymentForExistingOrder($prestashop_order->id, $prestashop_cart, $paynet_response);
+        }
+
+        return true;
     }
 
     /**
-     * Amount sent to the gateway for this payment, 0 if the currency has changed.
+     * Amount sent to the gateway for this payment, 0 if the currency differs.
      *
      * @param       Cart                    $prestashop_cart        Prestashop cart object.
      * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
+     * @param       string|null             $currency               Currency to compare with (the cart currency if null).
      *
      * @return      float
      */
-    protected function getPaidAmount(Cart $prestashop_cart, CallbackResponse $paynet_response)
+    protected function getPaidAmount(Cart $prestashop_cart, CallbackResponse $paynet_response, $currency = null)
     {
         Payneteasy::ensurePaymentColumns();
 
         $row = Db::getInstance()->getRow('
             SELECT `amount`, `currency` FROM `' . _DB_PREFIX_ . 'paynet_payments`
             WHERE `id_paynet_payment` = ' . (int) $paynet_response->getPaymentPaynetId() . '
-              AND `id_prestashop_cart` = ' . (int) $prestashop_cart->id
+              AND `id_prestashop_cart` = ' . (int) $prestashop_cart->id, false
         );
 
-        $currency = Currency::getCurrencyInstance($prestashop_cart->id_currency)->iso_code;
+        if ($currency === null)
+        {
+            $currency = Currency::getCurrencyInstance($prestashop_cart->id_currency)->iso_code;
+        }
 
         if (empty($row))
         {
@@ -730,7 +1274,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             return (float) $prestashop_cart->getOrderTotal();
         }
 
-        if (strcasecmp((string) $row['currency'], (string) $currency) !== 0)
+        if ((string) $currency === '' || strcasecmp((string) $row['currency'], (string) $currency) !== 0)
         {
             return 0;
         }
@@ -746,6 +1290,8 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       int                     $order_status_id        Order status id.
      * @param       float                   $payment_amount         Payment amount.
      * @param       string                  $order_comment          Comment for order.
+     *
+     * @return      boolean     False if the order was not created or not linked with the payment.
      */
     protected function createOrder(
         Cart $prestashop_cart,
@@ -754,7 +1300,6 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $payment_amount,
         $order_comment = null)
     {
-        $db = Db::getInstance();
         $paynet_payment_id = (int) $paynet_response->getPaymentPaynetId();
         $prestashop_cart_id = (int) $prestashop_cart->id;
 
@@ -770,11 +1315,14 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             $prestashop_cart->secure_key
         );
 
-        $db->update(
-            'paynet_payments',
-            array('id_prestashop_order' => $this->module->currentOrder),
-            "`id_paynet_payment` = {$paynet_payment_id} AND `id_prestashop_cart` = {$prestashop_cart_id}"
-        );
+        if (!(int) $this->module->currentOrder)
+        {
+            $this->logError('The order was not created', $prestashop_cart, array('id_paynet_payment' => $paynet_payment_id));
+            return false;
+        }
+
+        // A failed link is completed by the repeated notification (recordPaymentForExistingOrder())
+        return $this->linkAttempt((int) $this->module->currentOrder, $prestashop_cart, $paynet_payment_id);
     }
 
     /**

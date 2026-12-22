@@ -151,12 +151,18 @@ class PaymentAggregate
      * the status request failed or the gateway does not confirm the approval yet. Data that
      * do not match the payment are final.
      *
-     * @param       \Exception      $exception
+     * @param       \Throwable      $exception
      *
      * @return      boolean
      */
-    public function isTemporaryFailure(\Exception $exception)
+    public function isTemporaryFailure(\Throwable $exception)
     {
+        // A PHP error of the shop or of another module: the request may succeed later
+        if (!$exception instanceof \Exception)
+        {
+            return true;
+        }
+
         // A failure of the database (PHP 8.1+ throws it): the result may still be recorded
         if ($exception instanceof \mysqli_sql_exception || $exception instanceof \PDOException)
         {
@@ -178,8 +184,159 @@ class PaymentAggregate
 
         // The gateway does not report the payment as approved yet. An error answer to the status
         // request lists all fields, the status among them: it is temporary too. A lost approval
-        // costs more than a few repeated notifications.
-        return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $exception->getMessage());
+        // costs more than a few repeated notifications. An answer about another payment or order
+        // can not be read either.
+        return (bool) preg_match('/not confirmed by the gateway: (.*, )?(status|paynet-order-id|merchant-order-id)(,|$)/', $exception->getMessage());
+    }
+
+    /**
+     * True, if the gateway confirmed the approval of the payment, but for another amount, currency
+     * or transaction type than the attempt: the result is final, the merchant checks it.
+     *
+     * @param       \Throwable      $exception      Exception of finishSale().
+     *
+     * @return      boolean
+     */
+    public function isConfirmationMismatch(\Throwable $exception)
+    {
+        return count($this->getConfirmationMismatchFields($exception)) > 0;
+    }
+
+    /**
+     * The fields (amount, currency, transaction-type) in which the approval confirmed by the
+     * gateway differs from the attempt. Empty if the exception is not such a mismatch: then
+     * the status, the payment or the order differ, or the status request failed.
+     *
+     * @param       \Throwable      $exception      Exception of finishSale().
+     *
+     * @return      array
+     */
+    public function getConfirmationMismatchFields(\Throwable $exception)
+    {
+        if (    !$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+            ||  $exception->getPrevious() !== null
+            ||  !preg_match('/^Payment status was not confirmed by the gateway: ([a-z, -]+)$/', $exception->getMessage(), $match))
+        {
+            return array();
+        }
+
+        // Only these fields differ: the status, the payment and the order are the ones asked for
+        $fields = array_values(array_unique(explode(', ', $match[1])));
+        foreach ($fields as $field)
+        {
+            if (!in_array($field, array('amount', 'currency', 'transaction-type'), true))
+            {
+                return array();
+            }
+        }
+
+        return $fields;
+    }
+
+    /**
+     * Result of the status request of an attempt: the sale is approved for its amount and currency
+     */
+    const ATTEMPT_APPROVED   = 'approved';
+
+    /**
+     * The sale is still processing (an open payment form)
+     */
+    const ATTEMPT_PROCESSING = 'processing';
+
+    /**
+     * The sale itself is declined, filtered or ended with an error: no money was taken
+     */
+    const ATTEMPT_DECLINED   = 'declined';
+
+    /**
+     * The status could not be read or is not clear (no answer, an error answer, another amount,
+     * a reversal or a chargeback): the attempt may be paid
+     */
+    const ATTEMPT_UNKNOWN    = 'unknown';
+
+    /**
+     * Asks the gateway for the status of an earlier payment attempt of the cart.
+     *
+     * @param       Cart        $prestashop_cart        Prestashop cart.
+     * @param       string      $paynet_payment_id      Gateway payment id of the attempt.
+     * @param       float       $amount                 Amount sent to the gateway (cart total if null).
+     * @param       string      $currency               Currency sent to the gateway (cart currency if null).
+     *
+     * @return      string      One of the ATTEMPT_* constants.
+     */
+    public function getAttemptStatus(Cart $prestashop_cart, $paynet_payment_id, $amount = null, $currency = null)
+    {
+        $payment_processor  = new PaymentProcessor;
+        $paynet_transaction = $this->getPaynetTransaction($prestashop_cart);
+        $payment            = $paynet_transaction->getPayment();
+
+        $payment->setPaynetId($paynet_payment_id);
+
+        if (!is_null($amount))
+        {
+            $payment->setAmount($amount);
+        }
+
+        if (is_string($currency) && $currency !== '')
+        {
+            $payment->setCurrency($currency);
+        }
+
+        $query = $payment_processor->getQuery('status');
+
+        try
+        {
+            $response = $payment_processor->makeRequest($query->createRequest($paynet_transaction));
+        }
+        catch (\Exception $e)
+        {
+            return self::ATTEMPT_UNKNOWN;
+        }
+
+        // An error answer of the gateway to the status request says nothing about the sale
+        if ($response->getType() !== 'status-response')
+        {
+            return self::ATTEMPT_UNKNOWN;
+        }
+
+        // Only the result of the sale itself counts: a status of a reversal or a chargeback
+        // is not clear for the sale
+        $type = isset($response['transaction-type']) && is_scalar($response['transaction-type'])
+              ? strtolower(trim((string) $response['transaction-type'])) : '';
+        $is_sale = $type === '' || $type === 'sale';
+
+        try
+        {
+            // Checks the payment id, the order, and for an approval the amount and currency
+            $query->processResponse($paynet_transaction, $response);
+        }
+        catch (\PaynetEasy\PaynetEasyApi\Exception\ValidationException $e)
+        {
+            return self::ATTEMPT_UNKNOWN;
+        }
+        catch (\PaynetEasy\PaynetEasyApi\Exception\PaynetException $e)
+        {
+            // The validated answer of the status "error": the sale ended with an error
+            return $is_sale && $response->getStatus() === 'error' ? self::ATTEMPT_DECLINED : self::ATTEMPT_UNKNOWN;
+        }
+
+        if ($response->isApproved())
+        {
+            return $is_sale ? self::ATTEMPT_APPROVED : self::ATTEMPT_UNKNOWN;
+        }
+
+        // A reversal or another operation in progress is not an open payment form
+        if ($response->isProcessing())
+        {
+            return $is_sale ? self::ATTEMPT_PROCESSING : self::ATTEMPT_UNKNOWN;
+        }
+
+        if ($response->isDeclined() || $response->getStatus() === 'error')
+        {
+            return $is_sale ? self::ATTEMPT_DECLINED : self::ATTEMPT_UNKNOWN;
+        }
+
+        return self::ATTEMPT_UNKNOWN;
     }
 
     /**

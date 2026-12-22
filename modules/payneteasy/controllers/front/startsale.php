@@ -37,6 +37,23 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
      */
     public function display()
     {
+        // Any failure of the shop or of another module: the customer gets a fixed text,
+        // the log gets the exception class
+        try
+        {
+            return $this->startPayment();
+        }
+        catch (\Throwable $ex)
+        {
+            return $this->displayTechnicalError($ex);
+        }
+    }
+
+    /**
+     * Starts the payment of the checkout cart (see display()).
+     */
+    protected function startPayment()
+    {
         $payment_aggregate = new PaymentAggregate($this->module);
         $prestashop_cart = $this->context->cart;
 
@@ -57,6 +74,20 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             return;
         }
 
+        // A new form may replace an earlier form that is still processing (an abandoned form
+        // would block the cart until the gateway expires it). An earlier attempt that is
+        // approved, or whose status can not be read, may be paid: no new sale is started.
+        $unsettled = $this->getUnsettledAttemptId($payment_aggregate, $prestashop_cart);
+        if ($unsettled !== '')
+        {
+            PrestaShopLogger::addLog(
+                'PaynetEasy: payment for cart ' . (int) $prestashop_cart->id . ' was not started: earlier payment '
+                . $unsettled . ' may be paid, check it in the PaynetEasy merchant interface',
+                3
+            );
+            return $this->displayCustomerText($this->module->l('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
+        }
+
         // Each payment has its own random token: the gateway links carry it instead of the cart secure key
         $return_token  = bin2hex(random_bytes(32));
         $return_params = array('id_cart' => $prestashop_cart->id, 'token' => $return_token);
@@ -71,7 +102,7 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
             $paynet_response = $payment_aggregate->startSale($prestashop_cart, $return_url, $callback_url);
             $this->savePaynetPayment($paynet_response, $prestashop_cart, $return_token);
         }
-        catch (Exception $ex)
+        catch (\Throwable $ex)
         {
             // Nothing was paid: the cart is kept, so the customer can try again. Data of the
             // customer that did not pass the checks (e.g. no phone or postcode) is named.
@@ -183,6 +214,51 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
     }
 
     /**
+     * The first earlier attempt of the cart that may be paid: the gateway reports it as approved,
+     * or its status can not be read. Attempts that are processing or declined do not count.
+     *
+     * @param       PaymentAggregate    $payment_aggregate      Payment aggregate.
+     * @param       Cart                $prestashop_cart        Prestashop cart object.
+     *
+     * @return      string      Gateway payment id or an empty string.
+     */
+    protected function getUnsettledAttemptId(PaymentAggregate $payment_aggregate, Cart $prestashop_cart)
+    {
+        PaynetEasy::ensurePaymentColumns();
+
+        $rows = Db::getInstance()->executeS('
+            SELECT `id_paynet_payment`, `amount`, `currency` FROM `' . _DB_PREFIX_ . 'paynet_payments`
+            WHERE `id_prestashop_cart` = ' . (int) $prestashop_cart->id . '
+            ORDER BY `id_paynet_payment` DESC
+        ', true, false);
+
+        // The attempts of the cart can not be read: one of them may be paid
+        if (!is_array($rows))
+        {
+            return 'of the cart';
+        }
+
+        foreach ($rows as $row)
+        {
+            $paynet_payment_id = (string) $row['id_paynet_payment'];
+
+            $status = $payment_aggregate->getAttemptStatus(
+                $prestashop_cart,
+                $paynet_payment_id,
+                $row['amount'],
+                (string) $row['currency']
+            );
+
+            if ($status !== PaymentAggregate::ATTEMPT_PROCESSING && $status !== PaymentAggregate::ATTEMPT_DECLINED)
+            {
+                return $paynet_payment_id;
+            }
+        }
+
+        return '';
+    }
+
+    /**
      * Saves information about PaynetEasy payment to database.
      *
      * @param       Response        $paynet_response        Response from PaynetEasy server.
@@ -214,18 +290,30 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
     /**
      * Displays message about occured technical error.
      *
-     * @param       Exception       $ex             Error cause.
+     * @param       \Throwable      $ex             Error cause.
      * @param       string          $customer_text  Text for the customer, empty for the general one.
      */
-    protected function displayTechnicalError(Exception $ex, $customer_text = '')
+    protected function displayTechnicalError(\Throwable $ex, $customer_text = '')
     {
         $customer_text = $customer_text !== '' ? $customer_text : $this->module->l('The payment could not be started. Please try again later or choose another payment method.');
 
         PrestaShopLogger::addLog(
-            // Only the exception class is logged: exception messages can contain customer data
-            'PaynetEasy: payment for cart ' . (int) $this->context->cart->id . ' was not started: ' . get_class($ex),
+            // Only the exception class and code are logged: exception messages can contain customer data
+            'PaynetEasy: payment for cart ' . (int) $this->context->cart->id . ' was not started: ' . get_class($ex)
+            . ' (code ' . preg_replace('/[^0-9A-Za-z]+/', '', (string) $ex->getCode()) . ')',
             3
         );
+
+        return $this->displayCustomerText($customer_text);
+    }
+
+    /**
+     * Shows a fixed text to the customer. The cart and the customer session are kept.
+     *
+     * @param       string      $customer_text      Text for the customer.
+     */
+    protected function displayCustomerText($customer_text)
+    {
         $this->context->smarty->assign('error_message', $customer_text);
 
 		// No order was created: the customer session and the cart are kept

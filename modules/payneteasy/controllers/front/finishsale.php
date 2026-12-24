@@ -32,6 +32,15 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      */
     public function init()
     {
+        // A notification with neither the signature of the gateway nor the token of a payment
+        // started by the shop gets the same answer for any cart, before the shop starts a visitor
+        // session: nothing is locked, written or asked from the gateway
+        if ($this->isServerCallback() && !$this->isGatewayOrPaymentRequest())
+        {
+            $this->debugLog('A notification without the gateway signature and the payment token was refused');
+            $this->displayResult(true, false);
+        }
+
         if (    !$this->isServerCallback()
             &&  isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
         {
@@ -107,6 +116,12 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * Seconds the fields of a customer return are kept on the server.
      */
     const RETURN_TTL = 600;
+
+    /**
+     * Seconds of the window in which one request of the customer of a payment, or one copy of
+     * the same signed request, is processed (see claimWindow())
+     */
+    const WINDOW_SECONDS = 3;
 
     /**
      * Times the page of a payment that is not finished opens itself again, every
@@ -217,6 +232,173 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
     }
 
     /**
+     * True if the request has the signature of the gateway for its cart, or the token of a
+     * payment started by the shop for the cart. Only such a request is processed further.
+     *
+     * @return      boolean
+     */
+    protected function isGatewayOrPaymentRequest()
+    {
+        try
+        {
+            $id_cart         = Tools::getValue('id_cart');
+            $prestashop_cart = new Cart((is_string($id_cart) && ctype_digit($id_cart)) ? (int) $id_cart : 0);
+            $paynet_response = new CallbackResponse(array_merge($_GET, $_POST));
+
+            if ((new PaymentAggregate($this->module))->isSignedRequest($prestashop_cart, $paynet_response))
+            {
+                return true;
+            }
+        }
+        catch (\Throwable $ex)
+        {
+            // A failure of the shop: the request is processed and answered as before (a signed
+            // notification is asked again)
+            return true;
+        }
+
+        try
+        {
+            $this->validatePaymentData($prestashop_cart, $paynet_response);
+
+            return true;
+        }
+        catch (\Throwable $ex)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Key of the window of the request (see claimWindow()), empty for none.
+     *
+     * A signed notification and a signed customer return each have a window by their signature:
+     * one copy of the same request in a few seconds. Another request of the customer of the
+     * payment has the window of the cart. A notification without the signature makes no
+     * gateway request and has no window.
+     *
+     * @param       Cart                    $prestashop_cart        Prestashop cart object.
+     * @param       CallbackResponse        $paynet_response        PaynetEasy payment response.
+     * @param       boolean                 $is_callback            True for the gateway server callback.
+     * @param       boolean                 $is_signed              The request has the gateway signature.
+     *
+     * @return      string
+     */
+    protected function getWindowKey(Cart $prestashop_cart, CallbackResponse $paynet_response, $is_callback, $is_signed)
+    {
+        if ($is_signed)
+        {
+            $control = strtolower((string) $paynet_response->getControlCode());
+
+            return ($is_callback ? 'cb.' : 'ret.') . (int) $prestashop_cart->id . '.' . substr(sha1($control), 0, 20);
+        }
+
+        return $is_callback ? '' : 'cart.' . (int) $prestashop_cart->id;
+    }
+
+    /**
+     * Takes the window of the key: true if no request took it in the last WINDOW_SECONDS
+     * seconds. The time is kept in a small file in the cache folder of the shop (nothing is
+     * written to the database). If the file can not be used, the request is not limited.
+     *
+     * @param       string      $key        Window key, empty for no window.
+     *
+     * @return      boolean
+     */
+    protected function claimWindow($key)
+    {
+        if ($key === '')
+        {
+            return true;
+        }
+
+        try
+        {
+            $dir = rtrim(defined('_PS_CACHE_DIR_') ? _PS_CACHE_DIR_ : sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'payneteasy_windows';
+
+            if (!is_dir($dir) && !mkdir($dir, 0750, true) && !is_dir($dir))
+            {
+                return true;
+            }
+
+            // The name has no data of the request: a hash of the shop and the key
+            $file   = $dir . DIRECTORY_SEPARATOR . 'w_' . sha1(_DB_NAME_ . '.' . _DB_PREFIX_ . '.' . $key) . '.lock';
+            $handle = fopen($file, 'c+');
+            if ($handle === false)
+            {
+                return true;
+            }
+        }
+        catch (\Throwable $ex)
+        {
+            return true;
+        }
+
+        try
+        {
+            // The window is read and written by one request at a time; a request that finds it
+            // being taken does not wait. A file system without locks does not limit anything.
+            $would_block = 0;
+            if (!flock($handle, LOCK_EX | LOCK_NB, $would_block))
+            {
+                return !$would_block;
+            }
+
+            $now  = microtime(true);
+            $last = trim((string) stream_get_contents($handle));
+
+            // A time a little ahead (rounding, another server clock) is inside the window too
+            if (is_numeric($last) && abs($now - (float) $last) < self::WINDOW_SECONDS)
+            {
+                return false;
+            }
+
+            ftruncate($handle, 0);
+            rewind($handle);
+            fwrite($handle, sprintf('%.6F', $now));
+            fflush($handle);
+
+            // Old windows are removed now and then
+            if (mt_rand(1, 50) === 1)
+            {
+                foreach ((array) glob($dir . DIRECTORY_SEPARATOR . 'w_*.lock') as $old)
+                {
+                    if (is_string($old) && $old !== $file && is_file($old) && filemtime($old) < time() - 60)
+                    {
+                        unlink($old);
+                    }
+                }
+            }
+
+            return true;
+        }
+        catch (\Throwable $ex)
+        {
+            return true;
+        }
+        finally
+        {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Writes a short reason to the PHP error log when the debug mode of the shop is on. Used
+     * for requests of anybody else than the gateway and the customer: they write nothing to
+     * the database.
+     *
+     * @param       string      $reason     Short reason (no request data).
+     */
+    protected function debugLog($reason)
+    {
+        if (defined('_PS_MODE_DEV_') && _PS_MODE_DEV_)
+        {
+            error_log('PaynetEasy: ' . preg_replace('/[^\x20-\x7E]+/', ' ', (string) $reason));
+        }
+    }
+
+    /**
      * Validates response from PaynetEasy server.
      *
      * Creates the order if the payment was successful
@@ -275,7 +457,27 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         }
         catch (\Throwable $ex)
         {
-            $this->logError('Payment data not valid: ' . get_class($ex), null, null, $paynet_response);
+            // Anybody else than the gateway and the customer of the cart writes nothing: the
+            // log of the shop gets only signed requests and requests of the customer
+            $is_cart_customer = Validate::isLoadedObject($prestashop_cart)
+                             && (int) $this->context->customer->id > 0
+                             && (int) $prestashop_cart->id_customer === (int) $this->context->customer->id;
+
+            // A signed request is logged once in its window: a replayed copy does not fill the log
+            if (    ($is_signed && $this->claimWindow($this->getWindowKey($prestashop_cart, $paynet_response, $is_callback, true)))
+                ||  (!$is_signed && !$is_callback && $is_cart_customer))
+            {
+                $this->logError('Payment data not valid: ' . get_class($ex), null, null, $paynet_response);
+            }
+            elseif ($is_signed)
+            {
+                $this->debugLog('A repeated signed request with an invalid payment token was not logged again');
+            }
+            else
+            {
+                $this->debugLog('A request without the gateway signature and the payment token was refused');
+            }
+
             if ($is_callback)
             {
                 // The payment table could not be read now (or the shop failed): a signed
@@ -285,9 +487,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 return $this->displayResult(true, false, null, $is_signed && $db_failure);
             }
             // Not a payment started by the shop for this cart: only the customer of the cart gets
-            // the page (an old link of a payment that may be paid), and the merchant is told
-            if (    !Validate::isLoadedObject($prestashop_cart)
-                ||  (int) $prestashop_cart->id_customer !== (int) $this->context->customer->id)
+            // the page (an old link of a payment that may be paid), and the merchant is told.
+            // Anybody else gets the home page for any cart.
+            if (!$is_cart_customer)
             {
                 Tools::redirect('index.php');
             }
@@ -296,6 +498,27 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
 
         $error_message = null;
         $this->current_payment_id = (int) $paynet_payment['id_paynet_payment'];
+
+        // Not more than one gateway request in a few seconds: for the customer of the payment
+        // (the waiting page is shown meanwhile), and for the same signed request (a repeated
+        // notification is answered "send it again"). A signed customer return has its own
+        // window by its signature, so the real return of the customer is always processed.
+        if (!$this->claimWindow($this->getWindowKey($prestashop_cart, $paynet_response, $is_callback, $is_signed)))
+        {
+            if ($is_callback)
+            {
+                // The same notification is being processed: the gateway may send it again soon
+                return $this->displayResult(true, false, null, true, self::WINDOW_SECONDS);
+            }
+
+            // No lock and no gateway request: the order of the payment, if the result is known
+            // already, or the waiting page that opens itself again after the window. The request
+            // that took the window tells the merchant if the result stays unknown. A request
+            // without the key of kept fields opens its own address again after the window.
+            $prestashop_order_id = $this->getResultOrderId($prestashop_cart, $paynet_payment['id_paynet_payment']);
+            return $prestashop_order_id ? $this->displayOrderResult($prestashop_cart, $prestashop_order_id)
+                                        : $this->displayMessage(true, false, $prestashop_cart, true);
+        }
 
         try
         {
@@ -333,8 +556,18 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
                 ||  $paynet_response->getStatus() !== 'error')
             {
                 $temporary = $is_signed && $payment_aggregate->isTemporaryFailure($ex);
-                $this->logError('Payment is not confirmed: ' . get_class($ex) . ($temporary ? ', the result may still come' : ''),
-                                $prestashop_cart, $paynet_payment, $paynet_response);
+
+                // A notification without the signature (a forged one with the payment token) has no
+                // window of its own: it is logged once in the window of the cart, the answer stays 400
+                if ($is_callback && !$is_signed && !$this->claimWindow('cart.' . (int) $prestashop_cart->id))
+                {
+                    $this->debugLog('A repeated notification without the gateway signature was not logged again');
+                }
+                else
+                {
+                    $this->logError('Payment is not confirmed: ' . get_class($ex) . ($temporary ? ', the result may still come' : ''),
+                                    $prestashop_cart, $paynet_payment, $paynet_response);
+                }
                 if ($is_callback)
                 {
                     // The gateway repeats the notification that the shop could not process now
@@ -1388,8 +1621,9 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       boolean     $processed          True if the payment result was processed.
      * @param       string|null $message            Error message for the customer.
      * @param       boolean     $retry              The notification could not be processed now: the gateway sends it again.
+     * @param       int         $retry_after        Seconds for the Retry-After header of a notification to send again.
      */
-    protected function displayResult($is_callback, $processed, $message = null, $retry = false)
+    protected function displayResult($is_callback, $processed, $message = null, $retry = false, $retry_after = 60)
     {
         if (!$is_callback)
         {
@@ -1401,7 +1635,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
             header($retry ? 'HTTP/1.1 503 Service Unavailable' : 'HTTP/1.1 400 Bad Request');
             if ($retry)
             {
-                header('Retry-After: 60');
+                header('Retry-After: ' . max(1, (int) $retry_after));
             }
         }
 
@@ -1417,14 +1651,20 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
      * @param       boolean     $wait       The payment may still finish: the page opens itself again.
      * @param       boolean     $signed     The request has the signature of the gateway: the merchant is told.
      * @param       Cart|null   $prestashop_cart    The cart of the payment.
+     * @param       boolean     $after_window       The request was refused by its window: a request without
+     *                                              kept fields opens its own address again after the window.
      */
-    protected function displayMessage($wait, $signed = true, $prestashop_cart = null)
+    protected function displayMessage($wait, $signed = true, $prestashop_cart = null, $after_window = false)
     {
         $shown = max(0, (int) Tools::getValue('pne_wait', 0));
         $key   = isset($_GET['r']) && is_string($_GET['r']) && preg_match('/^[0-9a-f]{32}$/', $_GET['r']) ? $_GET['r'] : '';
 
+        // The same address of the request (a path of this shop): the window, not a counter, limits it
+        $same_url = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
+        $same_url = $wait && $after_window && $key === '' && preg_match('#^/(?![/\\\\])[^\s]*$#', $same_url) ? $same_url : '';
+
         // The page of a return opens itself again while its kept fields last
-        if ($wait && ($key === '' || $shown >= self::MAX_WAIT_PAGES))
+        if ($wait && $same_url === '' && ($key === '' || $shown >= self::MAX_WAIT_PAGES))
         {
             $wait = false;
         }
@@ -1439,9 +1679,10 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         $text  = $wait
             ? $this->module->l('The payment is being processed. This page will refresh automatically; please do not pay for the order again.')
             : $this->module->l('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.');
-        $refresh = $wait
-            ? $this->context->link->getModuleLink('payneteasy', 'finishsale', array('r' => $key, 'pne_wait' => $shown + 1), true)
-            : null;
+        $refresh = !$wait ? null
+                 : ($same_url !== '' ? $same_url
+                                     : $this->context->link->getModuleLink('payneteasy', 'finishsale', array('r' => $key, 'pne_wait' => $shown + 1), true));
+        $delay   = $same_url !== '' ? self::WINDOW_SECONDS : self::WAIT_SECONDS;
 
         $html = function ($value)
         {
@@ -1453,7 +1694,7 @@ class PayneteasyFinishsaleModuleFrontController extends ModuleFrontController
         header('Referrer-Policy: no-referrer');
 
         die('<!DOCTYPE html><html><head><meta charset="utf-8">'
-            . ($refresh !== null ? '<meta http-equiv="refresh" content="' . self::WAIT_SECONDS . ';url=' . $html($refresh) . '">' : '')
+            . ($refresh !== null ? '<meta http-equiv="refresh" content="' . $delay . ';url=' . $html($refresh) . '">' : '')
             . '<title>' . $html($title) . '</title></head><body>'
             . '<h1>' . $html($title) . '</h1><p>' . $html($text) . '</p>'
             . '<p><a href="' . $html($this->context->link->getPageLink('index', true)) . '">' . $html(Configuration::get('PS_SHOP_NAME')) . '</a></p>'

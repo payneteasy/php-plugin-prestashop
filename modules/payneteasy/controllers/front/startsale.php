@@ -54,6 +54,14 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
      */
     protected function startPayment()
     {
+        // The payment is started only from the checkout of the shop: the request carries the
+        // random start token of the visitor cookie. A link or a form of another site does not
+        // know it and starts nothing.
+        if (!$this->isStartRequest())
+        {
+            return $this->displayCustomerText($this->module->l('The payment could not be started. Please try again later or choose another payment method.'));
+        }
+
         $payment_aggregate = new PaymentAggregate($this->module);
         $prestashop_cart = $this->context->cart;
 
@@ -115,6 +123,33 @@ class PayneteasyStartsaleModuleFrontController extends ModuleFrontController
         }
 
         Tools::redirectLink($paynet_response->getRedirectUrl());
+    }
+
+    /**
+     * True if the request carries the start token of the visitor cookie, as a posted field or
+     * in the address (the payment option of the checkout and the confirmation page of the
+     * module send both). A GET with the token is accepted too: some themes and one-page
+     * checkouts open the address of the option instead of posting its form.
+     *
+     * @return      boolean
+     */
+    protected function isStartRequest()
+    {
+        $expected = PaynetEasy::readStartToken($this->context);
+        if ($expected === '')
+        {
+            return false;
+        }
+
+        foreach (array($_POST, $_GET) as $fields)
+        {
+            if (isset($fields['token']) && is_string($fields['token']) && hash_equals($expected, $fields['token']))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

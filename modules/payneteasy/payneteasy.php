@@ -26,7 +26,7 @@ class PaynetEasy extends PaymentModule
     {
         $this->name            = 'payneteasy';
         $this->tab             = 'payments_gateways';
-        $this->version         = '1.1.11';
+        $this->version         = '1.1.12';
         $this->author          = 'Artem Ponomarenko';
         $this->currencies_mode = 'radio';
         $this->submit_action   = 'submit_' . $this->name;
@@ -159,10 +159,15 @@ class PaynetEasy extends PaymentModule
             return array();
         }
 
+        // The payment starts only with the random start token of the visitor cookie (see
+        // startsale): the checkout form posts it as a field, and the address carries it too
+        // for a theme or a one-page checkout that opens the address of the option itself
+        $token  = self::getStartToken($this->context);
         $option = new \PrestaShop\PrestaShop\Core\Payment\PaymentOption();
         $option->setModuleName($this->name)
                ->setCallToActionText($this->l('Pay by card (PaynetEasy)'))
-               ->setAction($this->context->link->getModuleLink($this->name, 'startsale', array(), true));
+               ->setAction($this->context->link->getModuleLink($this->name, 'startsale', array('token' => $token), true))
+               ->setInputs(array(array('type' => 'hidden', 'name' => 'token', 'value' => $token)));
 
         return array($option);
     }
@@ -437,6 +442,59 @@ class PaynetEasy extends PaymentModule
     public static function isHttpsUrl($url)
     {
         return is_string($url) && preg_match('#^https://[a-z0-9.-]+(:[0-9]+)?(/\S*)?$#i', $url) === 1;
+    }
+
+    /**
+     * Name of the field of the visitor cookie that keeps the start token
+     */
+    const START_TOKEN_FIELD = 'payneteasy_start_token';
+
+    /**
+     * The random start token of the visitor: created once in the cookie of the shop and reused
+     * while the cookie keeps it. It does not depend on the customer, so a one-page checkout that
+     * creates the guest customer only on confirmation still sends the right token.
+     *
+     * @param       Context     $context    Shop context.
+     *
+     * @return      string      The token, empty if the shop has no visitor cookie.
+     */
+    public static function getStartToken($context)
+    {
+        $token = self::readStartToken($context);
+
+        if ($token === '' && isset($context->cookie) && is_object($context->cookie))
+        {
+            $token = bin2hex(random_bytes(16));
+            $context->cookie->{self::START_TOKEN_FIELD} = $token;
+
+            // The checkout of PrestaShop 1.7+ draws the payment options after it has written
+            // the cookie for the page: the new token is written now (before any output)
+            if (method_exists($context->cookie, 'write'))
+            {
+                $context->cookie->write();
+            }
+        }
+
+        return $token;
+    }
+
+    /**
+     * The start token kept in the visitor cookie, without creating one.
+     *
+     * @param       Context     $context    Shop context.
+     *
+     * @return      string      The token, empty if there is none.
+     */
+    public static function readStartToken($context)
+    {
+        if (!isset($context->cookie) || !is_object($context->cookie) || !isset($context->cookie->{self::START_TOKEN_FIELD}))
+        {
+            return '';
+        }
+
+        $token = (string) $context->cookie->{self::START_TOKEN_FIELD};
+
+        return preg_match('/^[0-9a-f]{32}$/', $token) ? $token : '';
     }
 
     /**

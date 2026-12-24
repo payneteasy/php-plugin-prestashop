@@ -34,18 +34,20 @@
         </p>
     </div>
 
-	<p class="cart_navigation exclusive">
-		<a
-            href="{$link->getPageLink('order', true, NULL, "step=3")|escape:'html'}"
-            class="button-exclusive btn btn-default"
-        >
-            <i class="icon-chevron-left"></i>{l s='Other payment methods' mod='payneteasy'}
-        </a>
-		<a
-            href="{$link->getModuleLink('payneteasy', 'startsale', [], true)|escape:'html'}"
-            class="button btn btn-default button-medium"
-        >
-            <span>{l s='I confirm my order' mod='payneteasy'}<i class="icon-chevron-right right"></i></span>
-        </a>
-	</p>
+	{* The payment starts only with the start token of the visitor cookie: a copy of this
+	   template in a theme must keep the form and the field payneteasy_start_token *}
+	<form action="{$link->getModuleLink('payneteasy', 'startsale', [], true)|escape:'html'}" method="post">
+		<input type="hidden" name="token" value="{$payneteasy_start_token|escape:'html':'UTF-8'}" />
+		<p class="cart_navigation exclusive">
+			<a
+				href="{$link->getPageLink('order', true, NULL, "step=3")|escape:'html'}"
+				class="button-exclusive btn btn-default"
+			>
+				<i class="icon-chevron-left"></i>{l s='Other payment methods' mod='payneteasy'}
+			</a>
+			<button type="submit" class="button btn btn-default button-medium">
+				<span>{l s='I confirm my order' mod='payneteasy'}<i class="icon-chevron-right right"></i></span>
+			</button>
+		</p>
+	</form>
 {/if}
